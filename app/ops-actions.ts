@@ -8,7 +8,10 @@ import { rollCallClasses } from '@/lib/access';
 import { clock, saveRollCall, simulateRollCall, simulateStaffDay } from '@/lib/attendance';
 import { guard } from '@/lib/auth';
 import { currentEntity, currentYear, demoToday } from '@/lib/context';
+import { createEvent, deleteEvent } from '@/lib/calendar';
 import { cancelLeave, decideLeave, registerAsInstructor, requestLeave } from '@/lib/hr';
+import { addDuty, copyStaffing, saveClassStaffing, saveDuties, setCover } from '@/lib/roster';
+import { createPurchaseRequest, markPurchased, pettyCashOut, replenishPettyCash, setPettyCashFloat } from '@/lib/purchasing';
 import { moveStock, sellToChild } from '@/lib/stock';
 
 const refresh = () => revalidatePath('/', 'layout');
@@ -24,7 +27,7 @@ export async function saveRollCallAction(formData: FormData) {
   const entity = await currentEntity();
   const classId = Number(formData.get('classId'));
   const date = String(formData.get('date') ?? '');
-  const allowed = await rollCallClasses(user, entity.id, (await currentYear()).id);
+  const allowed = await rollCallClasses(user, entity.id, (await currentYear()).id, date);
   if (!allowed.some((c) => c.id === classId)) redirect('/?denied=1');
   const marks: Record<number, { status: string; note: string }> = {};
   for (const [key, value] of formData.entries()) {
@@ -114,4 +117,123 @@ export async function sellAction(formData: FormData) {
   refresh();
   if (r.invoiceId) redirect(user.role === 'admin' ? `/stock?msg=${encodeURIComponent('Sale recorded. An invoice with a QR code was created for the family')}` : `/invoices/${r.invoiceId}`);
   back('/stock', r.error);
+}
+
+// --------------------------------------------------------------------- calendar
+
+export async function createEventAction(formData: FormData) {
+  const user = await guard('calendar');
+  if (!['owner', 'director', 'admin'].includes(user.role)) redirect('/?denied=1');
+  const entity = await currentEntity();
+  const text = (k: string) => String(formData.get(k) ?? '');
+  const problem = await createEvent(entity.id, {
+    title: text('title'), detail: text('detail'), startDate: text('startDate'), endDate: text('endDate'), startTime: text('startTime'), kind: text('kind'),
+    audience: text('audience').split(':')[0], levelId: text('audience').startsWith('level:') ? Number(text('audience').slice(6)) : null,
+    classId: text('audience').startsWith('class:') ? Number(text('audience').slice(6)) : null, closesSchool: formData.get('closesSchool') === 'on',
+  }, user.display_name);
+  refresh();
+  back(`/calendar?month=${text('startDate').slice(0, 7) || ''}`, problem, 'Added to the calendar');
+}
+
+export async function deleteEventAction(formData: FormData) {
+  const user = await guard('calendar');
+  if (!['owner', 'director', 'admin'].includes(user.role)) redirect('/?denied=1');
+  const entity = await currentEntity();
+  await deleteEvent(entity.id, Number(formData.get('eventId')));
+  refresh();
+  back(`/calendar?month=${String(formData.get('month') ?? '')}`, null, 'Removed from the calendar');
+}
+
+// ------------------------------------------------------------------- purchasing
+
+export async function createPrAction(formData: FormData) {
+  const user = await guard('purchasing');
+  const entity = await currentEntity();
+  const today = await demoToday();
+  const text = (k: string) => String(formData.get(k) ?? '');
+  const problem = await createPurchaseRequest(entity.id, {
+    category: text('category'), description: text('description'), supplier: text('supplier'), amount: Math.round(Number(text('amount').replace(/,/g, '')) * 100) || 0, neededBy: text('neededBy'),
+  }, { id: user.id, name: user.display_name, role: user.role }, today, `${today} ${clockTime()}:00`);
+  refresh();
+  back('/purchasing', problem, 'Request sent for approval');
+}
+
+const moneyRoles = ['owner', 'director', 'finance'];
+
+export async function markPurchasedAction(formData: FormData) {
+  const user = await guard('purchasing');
+  if (!moneyRoles.includes(user.role)) redirect('/?denied=1');
+  const entity = await currentEntity();
+  const problem = await markPurchased(entity.id, Number(formData.get('requestId')), Math.round(Number(String(formData.get('actual') ?? '').replace(/,/g, '')) * 100) || 0,
+    String(formData.get('paidFrom') ?? ''), String(formData.get('receiptRef') ?? ''), await demoToday(), user.display_name);
+  refresh();
+  back('/purchasing', problem, 'Marked as bought');
+}
+
+export async function pettyCashAction(formData: FormData) {
+  const user = await guard('purchasing');
+  if (!moneyRoles.includes(user.role)) redirect('/?denied=1');
+  const entity = await currentEntity();
+  const today = await demoToday();
+  const what = String(formData.get('what') ?? '');
+  const amount = Math.round(Number(String(formData.get('amount') ?? '').replace(/,/g, '')) * 100) || 0;
+  const problem = what === 'replenish' ? await replenishPettyCash(entity.id, today, user.display_name)
+    : what === 'float' ? await setPettyCashFloat(entity.id, amount, today, user.display_name)
+      : await pettyCashOut(entity.id, amount, String(formData.get('category') ?? ''), String(formData.get('description') ?? ''), today, user.display_name);
+  refresh();
+  back('/purchasing', problem, what === 'replenish' ? 'Petty cash topped up to the float' : what === 'float' ? 'Float set' : 'Petty cash expense recorded');
+}
+
+// ----------------------------------------------------------------------- roster
+
+const rosterRoles = ['owner', 'director', 'admin', 'hr'];
+
+export async function saveStaffingAction(formData: FormData) {
+  const user = await guard('roster');
+  if (!rosterRoles.includes(user.role)) redirect('/?denied=1');
+  const entity = await currentEntity();
+  const year = await currentYear();
+  const ids = [...new Set([...formData.keys()].filter((k) => k.startsWith('homeroom_')).map((k) => Number(k.slice(9))))];
+  const rows = ids.map((id) => ({ classId: id, homeroom: Number(formData.get(`homeroom_${id}`)), co_teacher: Number(formData.get(`co_teacher_${id}`)), assistant: Number(formData.get(`assistant_${id}`)) }));
+  const problem = await saveClassStaffing(entity.id, year.id, rows);
+  refresh();
+  back('/roster', problem, 'Class staffing saved for the year');
+}
+
+export async function copyStaffingAction(formData: FormData) {
+  await guard('roster');
+  const entity = await currentEntity();
+  const n = await copyStaffing(entity.id, Number(formData.get('fromYearId')), (await currentYear()).id);
+  refresh();
+  back('/roster', null, n ? `${n} assignments carried forward` : 'Nothing to carry forward');
+}
+
+export async function saveDutiesAction(formData: FormData) {
+  await guard('roster');
+  const entity = await currentEntity();
+  const termId = Number(formData.get('termId'));
+  const grid = [...formData.entries()].filter(([k]) => k.startsWith('duty_')).map(([k, v]) => {
+    const [, dutyId, weekday] = k.split('_');
+    return { dutyId: Number(dutyId), weekday: Number(weekday), staffId: Number(v) };
+  });
+  await saveDuties(entity.id, termId, grid);
+  refresh();
+  back(`/roster?term=${termId}`, null, 'Duties saved for the term');
+}
+
+export async function addDutyAction(formData: FormData) {
+  await guard('roster');
+  const entity = await currentEntity();
+  const termId = Number(formData.get('termId'));
+  const problem = await addDuty(entity.id, termId, String(formData.get('name') ?? ''), String(formData.get('start') ?? ''), String(formData.get('end') ?? ''));
+  refresh();
+  back(`/roster?term=${termId}`, problem, 'Duty added. Now choose who does it each day');
+}
+
+export async function setCoverAction(formData: FormData) {
+  await guard('roster');
+  const entity = await currentEntity();
+  const problem = await setCover(entity.id, Number(formData.get('classId')), String(formData.get('date') ?? ''), Number(formData.get('staffId')));
+  refresh();
+  back('/roster', problem, 'Cover saved. That person can take the class register on the day');
 }

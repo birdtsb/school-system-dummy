@@ -1,8 +1,9 @@
 // HR: leave requests and balances, staff as club instructors, and the payroll input sheet.
 
+import { closedDates } from './calendar';
 import { log } from './collection';
 import { getDb, type Queryable } from './db';
-import { unpaidDeduction, workingDays, workingDaysInMonth } from './hr-rules';
+import { lastDayOfMonth, unpaidDeduction, workingDays, workingDaysInMonth } from './hr-rules';
 
 export type Balance = { leave_type_id: number; name: string; paid: boolean; allowance: number; approved: number; pending: number };
 
@@ -20,10 +21,10 @@ export async function requestLeave(entityId: number, staffId: number, typeId: nu
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) return 'Start and end dates are required.';
   if (end < start) return 'The end date is before the start date.';
   if (!reason.trim()) return 'A reason is required.';
-  const days = workingDays(start, end);
-  if (days === 0) return 'Those dates contain no working days.';
   const db = await getDb();
   return db.transaction(async (tx) => {
+    const days = workingDays(start, end, await closedDates(tx, entityId, start, end));
+    if (days === 0) return 'Those dates contain no working days.';
     const s = (await tx.query<{ id: number }>('select id from staff where id = $1 and entity_id = $2 and active', [staffId, entityId])).rows[0];
     if (!s) return 'Staff record not found.';
     const overlap = (await tx.query<{ n: number }>(
@@ -101,8 +102,9 @@ export async function payrollInput(entityId: number, month: string): Promise<Pay
   const unpaid = (await db.query<{ staff_id: number; start_date: string; end_date: string }>(
     `select r.staff_id, r.start_date, r.end_date from leave_request r join leave_type t on t.id = r.leave_type_id
       where r.entity_id = $1 and r.status = 'approved' and not t.paid`, [entityId])).rows;
+  const closed = await closedDates(db, entityId, `${month}-01`, lastDayOfMonth(month));
   return staff.map((s) => {
-    const days = unpaid.filter((u) => u.staff_id === s.id).reduce((n, u) => n + workingDaysInMonth(u.start_date, u.end_date, month), 0);
+    const days = unpaid.filter((u) => u.staff_id === s.id).reduce((n, u) => n + workingDaysInMonth(u.start_date, u.end_date, month, closed), 0);
     const deduction = unpaidDeduction(s.base, days);
     return { ...s, unpaid_days: days, deduction, total: s.base + s.club_pay - deduction };
   });

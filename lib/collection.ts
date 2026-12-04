@@ -7,7 +7,7 @@ import { addDays } from './money';
 // DUMMY RULE: an invoice issued after the term's due date falls due this many days after issue.
 const LATE_ISSUE_DAYS = 7;
 
-export async function nextNumber(tx: Queryable, entityId: number, docType: 'invoice' | 'receipt' | 'application' | 'lead' | 'letter'): Promise<number> {
+export async function nextNumber(tx: Queryable, entityId: number, docType: 'invoice' | 'receipt' | 'application' | 'lead' | 'letter' | 'credit_note' | 'purchase_request'): Promise<number> {
   const r = await tx.query<{ n: number }>(
     `insert into document_sequence (entity_id, doc_type, next_no) values ($1, $2, 2)
      on conflict (entity_id, doc_type) do update set next_no = document_sequence.next_no + 1
@@ -16,15 +16,34 @@ export async function nextNumber(tx: Queryable, entityId: number, docType: 'invo
   return r.rows[0].n;
 }
 
-export async function log(tx: Queryable, action: string, subject: string, detail = ''): Promise<void> {
-  await tx.query('insert into audit_log (action, subject, detail) values ($1, $2, $3)', [action, subject, detail]);
+/**
+ * Write to the audit trail. The actor comes from the signed-in session; pass entityId when the
+ * action is about a school other than the one the user is currently working in.
+ */
+export async function log(tx: Queryable, action: string, subject: string, detail = '', entityId: number | null = null): Promise<void> {
+  let actor = 'System';
+  let entity = entityId;
+  try {
+    const { cookies } = await import('next/headers');
+    const jar = await cookies();
+    const token = jar.get('sid')?.value;
+    const who = token
+      ? (await tx.query<{ display_name: string; entity_id: number | null }>(
+        'select u.display_name, u.entity_id from session s join app_user u on u.id = s.user_id where s.token = $1', [token])).rows[0]
+      : undefined;
+    actor = who ? who.display_name : 'Public form';
+    entity ??= who?.entity_id ?? (Number(jar.get('entity')?.value) || 1);
+  } catch {
+    // Not inside a request (a script or a test): keep the defaults.
+  }
+  await tx.query('insert into audit_log (action, subject, detail, entity_id, actor) values ($1, $2, $3, $4, $5)', [action, subject, detail, entity, actor]);
 }
 
 // ---------------------------------------------------------------- invoice run
 
 type ToBill = {
   child_id: number; family_id: number; code: string; level_id: number; start_date: string;
-  subsidy_eligible: boolean; is_new: boolean; sibling_rank: number; prior_invoices: number;
+  subsidy_eligible: boolean; is_new: boolean; sibling_rank: number; prior_invoices: number; staff_child: boolean;
 };
 type TermRow = { id: number; year_id: number; year_name: string; seq: number; name: string; start_date: string; end_date: string; teaching_weeks: number; due_date: string };
 
@@ -33,7 +52,7 @@ const TERM_SQL = 'select t.*, y.name as year_name from term t join academic_year
 // child_year gives the child's current class in that year and the date they first joined it,
 // so a class move mid-year does not restart proration.
 const TO_BILL_SQL = `
-  select c.id as child_id, c.family_id, c.code, cy.level_id, cy.joined_date as start_date, c.subsidy_eligible, c.is_new, c.sibling_rank,
+  select c.id as child_id, c.family_id, c.code, cy.level_id, cy.joined_date as start_date, c.subsidy_eligible, c.is_new, c.sibling_rank, c.staff_child,
          (select count(*) from invoice i where i.child_id = c.id and i.kind = 'term') as prior_invoices
     from child c
     join child_year cy on cy.child_id = c.id and cy.status = 'active'`;
@@ -50,7 +69,12 @@ async function linesForChild(tx: Queryable, entityId: number, term: TermRow, c: 
   const subsidy = (await tx.query<{ amount: number }>(
     'select amount from subsidy_rate where entity_id = $1 and year_id = $2 and level_id = $3',
     [entityId, term.year_id, c.level_id])).rows[0]?.amount ?? 0;
+  const extra = (await tx.query<{ kind: string; percent: number | null; amount: number | null }>(
+    `select kind, percent::float as percent, amount from discount_entitlement
+      where child_id = $1 and status = 'active' and (term_id is null or term_id = $2) order by id`, [c.child_id, term.id])).rows;
+  const LABEL: Record<string, string> = { scholarship: 'Scholarship', hardship: 'Hardship support', other: 'Approved discount' };
   return computeInvoiceLines({
+    staffChild: c.staff_child, extraDiscounts: extra.map((e) => ({ label: LABEL[e.kind] ?? e.kind, percent: e.percent, amount: e.amount })),
     items, optionalItemIds: optional, firstInvoice: c.is_new && c.prior_invoices === 0,
     termStart: term.start_date, termWeeks: term.teaching_weeks, startDate: c.start_date,
     siblingRank: c.sibling_rank, subsidyEligible: c.subsidy_eligible, subsidyAmount: subsidy,
@@ -110,6 +134,7 @@ export async function generateInvoices(entityId: number, termId: number, issueDa
            values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
           [inv.rows[0].id, l.feeItemId, l.kind, l.description, l.unitPrice, l.prorationNum, l.prorationDen, l.gross, l.discount, l.discountReason, l.net]);
       }
+      await applyFamilyCredit(tx, entityId, c.family_id, inv.rows[0].id, issueDate);
       created++;
     }
     await log(tx, 'invoice_run', `entity ${entityId} term ${termId}`, `${created} invoices`);
@@ -119,23 +144,36 @@ export async function generateInvoices(entityId: number, termId: number, issueDa
 
 // ------------------------------------------------------------ posting payments
 
-async function outstanding(tx: Queryable, invoiceId: number): Promise<number> {
-  const r = await tx.query<{ due: number }>(
-    `select i.total - coalesce((select sum(a.amount) from payment_allocation a where a.invoice_id = i.id), 0)::bigint as due
-       from invoice i where i.id = $1`, [invoiceId]);
+export async function outstanding(tx: Queryable, invoiceId: number): Promise<number> {
+  const r = await tx.query<{ due: number }>('select i.total - invoice_paid(i.id) as due from invoice i where i.id = $1', [invoiceId]);
   return r.rows[0].due;
 }
 
+/** Set an invoice to issued, part paid or paid from what has been allocated to it. */
+export async function refreshInvoiceStatus(tx: Queryable, invoiceId: number): Promise<void> {
+  await tx.query(
+    `update invoice set status = case when invoice_paid(id) >= total then 'paid' when invoice_paid(id) > 0 then 'part_paid' else 'issued' end where id = $1`, [invoiceId]);
+  await tx.query(
+    `update instalment_plan set status = 'completed' where invoice_id = $1 and status = 'active' and (select total - invoice_paid(id) from invoice where id = $1) <= 0`, [invoiceId]);
+}
+
+export type MoneyChannel = 'bill_payment' | 'transfer' | 'cash' | 'card';
+export const MONEY_CHANNELS = "('bill_payment', 'transfer', 'cash', 'cheque', 'card')";
+export const CHANNEL_LABEL: Record<string, string> = {
+  bill_payment: 'QR bill payment', transfer: 'Transfer', cash: 'Cash at counter', card: 'Card at counter', cheque: 'Cheque',
+  credit_note: 'Credit note', family_credit: 'Family credit used',
+};
+
 type PostArgs = {
   entityId: number; familyId: number; invoiceId: number; amount: number;
-  channel: 'bill_payment' | 'transfer' | 'cash'; paidAt: string; bankRef: string | null;
+  channel: MoneyChannel; paidAt: string; bankRef: string | null; recordedBy?: string; reference?: string | null;
 };
 
 /** B5 and B8: allocate to the named invoice; anything over becomes family credit. One receipt per payment. */
 export async function postPayment(tx: Queryable, a: PostArgs): Promise<number> {
   const pay = await tx.query<{ id: number }>(
-    `insert into payment (entity_id, family_id, paid_at, amount, channel, bank_ref) values ($1, $2, $3, $4, $5, $6) returning id`,
-    [a.entityId, a.familyId, a.paidAt, a.amount, a.channel, a.bankRef]);
+    `insert into payment (entity_id, family_id, paid_at, amount, channel, bank_ref, recorded_by, reference) values ($1, $2, $3, $4, $5, $6, $7, $8) returning id`,
+    [a.entityId, a.familyId, a.paidAt, a.amount, a.channel, a.bankRef, a.recordedBy ?? null, a.reference ?? null]);
   const paymentId = pay.rows[0].id;
 
   const due = await outstanding(tx, a.invoiceId);
@@ -144,16 +182,38 @@ export async function postPayment(tx: Queryable, a: PostArgs): Promise<number> {
     await tx.query('insert into payment_allocation (payment_id, invoice_id, amount) values ($1, $2, $3)', [paymentId, a.invoiceId, toInvoice]);
   }
   if (a.amount > toInvoice) {
-    await tx.query('insert into family_credit (entity_id, family_id, payment_id, amount) values ($1, $2, $3, $4)',
-      [a.entityId, a.familyId, paymentId, a.amount - toInvoice]);
+    await tx.query('insert into family_credit (entity_id, family_id, payment_id, amount, note, created_on) values ($1, $2, $3, $4, $5, $6)',
+      [a.entityId, a.familyId, paymentId, a.amount - toInvoice, 'Overpayment', a.paidAt.slice(0, 10)]);
   }
-  await tx.query(`update invoice set status = $2 where id = $1`, [a.invoiceId, due - toInvoice <= 0 ? 'paid' : 'part_paid']);
+  await refreshInvoiceStatus(tx, a.invoiceId);
 
   const entity = (await tx.query<{ code: string }>('select code from entity where id = $1', [a.entityId])).rows[0];
   const seq = await nextNumber(tx, a.entityId, 'receipt');
   await tx.query('insert into receipt (entity_id, payment_id, number, issued_at) values ($1, $2, $3, $4)',
     [a.entityId, paymentId, `${entity.code}-RC-27-${String(seq).padStart(5, '0')}`, a.paidAt]);
   return paymentId;
+}
+
+export async function familyCreditBalance(tx: Queryable, familyId: number): Promise<number> {
+  return (await tx.query<{ v: number }>('select coalesce(sum(amount), 0)::bigint as v from family_credit where family_id = $1', [familyId])).rows[0].v;
+}
+
+/**
+ * B8: use the family's credit on an invoice. Nothing new is received, so there is no receipt:
+ * the credit goes down and the invoice is settled by a payment of channel "family_credit".
+ */
+export async function applyFamilyCredit(tx: Queryable, entityId: number, familyId: number, invoiceId: number, date: string): Promise<number> {
+  const use = Math.min(await familyCreditBalance(tx, familyId), Math.max(await outstanding(tx, invoiceId), 0));
+  if (use <= 0) return 0;
+  const number = (await tx.query<{ number: string }>('select number from invoice where id = $1', [invoiceId])).rows[0].number;
+  const pay = (await tx.query<{ id: number }>(
+    `insert into payment (entity_id, family_id, paid_at, amount, channel) values ($1, $2, $3, $4, 'family_credit') returning id`,
+    [entityId, familyId, `${date} 00:00:00`, use])).rows[0].id;
+  await tx.query('insert into payment_allocation (payment_id, invoice_id, amount) values ($1, $2, $3)', [pay, invoiceId, use]);
+  await tx.query('insert into family_credit (entity_id, family_id, payment_id, amount, note, created_on) values ($1, $2, $3, $4, $5, $6)',
+    [entityId, familyId, pay, -use, `Used on ${number}`, date]);
+  await refreshInvoiceStatus(tx, invoiceId);
+  return use;
 }
 
 // ------------------------------------------------------------------ bank import
@@ -259,7 +319,6 @@ export async function simulateBankDay(entityId: number, day: string): Promise<Im
               i.total - coalesce((select sum(a.amount) from payment_allocation a where a.invoice_id = i.id), 0)::bigint as due
          from invoice i where i.entity_id = $1) x
       where due > 0 order by random()`, [entityId])).rows;
-  if (open.length === 0) return null;
 
   const banks = ['BBL', 'KBANK', 'SCB', 'KTB', 'BAY', 'TTB'];
   const stamp = () => `${day} ${String(8 + Math.floor(Math.random() * 12)).padStart(2, '0')}:${String(Math.floor(Math.random() * 60)).padStart(2, '0')}:00`;
@@ -267,7 +326,7 @@ export async function simulateBankDay(entityId: number, day: string): Promise<Im
 
   const report: BillPaymentRow[] = [];
   const statement: StatementRow[] = [];
-  const byQr = open.slice(0, Math.max(1, Math.ceil(open.length * 0.4)));
+  const byQr = open.slice(0, Math.ceil(open.length * 0.4));
   const byTransfer = open.slice(byQr.length, byQr.length + Math.min(3, open.length - byQr.length));
 
   byQr.forEach((inv, n) => {
@@ -291,17 +350,28 @@ export async function simulateBankDay(entityId: number, day: string): Promise<Im
   statement.push({ txnAt: stamp(), amount: 7_777_00, description: 'TRANSFER FROM XXX-X-X4821-X', bankRef: null });
   statement.push({ txnAt: `${day} 23:59:00`, amount: 18_42, description: 'INTEREST', bankRef: null });
 
+  // Counter takings reach the bank as one cash deposit and one card settlement, the latter less the bank's fee.
+  const takings = (await db.query<{ channel: string; total: number }>(
+    `select p.channel, sum(p.amount)::bigint as total from payment p
+      where p.entity_id = $1 and p.channel in ('cash', 'card') and not exists (select 1 from statement_match m where m.payment_id = p.id)
+      group by p.channel`, [entityId])).rows;
+  for (const t of takings) {
+    if (t.channel === 'cash') statement.push({ txnAt: `${day} 15:30:00`, amount: t.total, description: 'CASH DEPOSIT BRANCH', bankRef: null });
+    else statement.push({ txnAt: `${day} 23:30:00`, amount: t.total - Math.round(t.total * 0.0175), description: 'CARD SETTLEMENT NET OF FEE', bankRef: null });
+  }
+
   return importBankDay(entityId, report, statement);
 }
 
 /** Dummy only: one parent scans the QR on one invoice and pays what is outstanding. */
-export async function simulateQrPayment(entityId: number, invoiceId: number, day: string): Promise<ImportResult | null> {
+export async function simulateQrPayment(entityId: number, invoiceId: number, day: string, amount: number | null = null): Promise<ImportResult | null> {
   const db = await getDb();
   const inv = (await db.query<OpenInvoice>(
     `select i.id, i.ref1, i.ref2,
             i.total - coalesce((select sum(a.amount) from payment_allocation a where a.invoice_id = i.id), 0)::bigint as due
        from invoice i where i.entity_id = $1 and i.id = $2`, [entityId, invoiceId])).rows[0];
   if (!inv || inv.due <= 0) return null;
+  if (amount !== null) inv.due = Math.min(inv.due, amount); // the QR may ask for one instalment only
   const bankRef = `TX${day.replaceAll('-', '')}${Math.floor(Math.random() * 1e8).toString().padStart(8, '0')}`;
   const paidAt = `${day} 12:00:00`;
   return importBankDay(entityId,

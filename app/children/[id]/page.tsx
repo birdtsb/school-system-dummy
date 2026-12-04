@@ -157,7 +157,7 @@ export default async function ChildPortfolio({ params, searchParams }: { params:
         <div className="panel">
           <h2>Family</h2>
           <dl className="kv">
-            <dt>Family</dt><dd>{child.family}</dd>
+            <dt>Family</dt><dd>{['owner', 'director', 'finance'].includes(user.role) ? <Link href={`/families/${child.family_id}`}>{child.family}</Link> : child.family}</dd>
             <dt>Address</dt><dd>{child.address ?? 'not recorded'}</dd>
             {parents.flatMap((p, i) => [
               <dt key={`pt${i}`}>{p.relationship}</dt>,

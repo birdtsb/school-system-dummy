@@ -3,11 +3,12 @@ import { guard } from '@/lib/auth';
 import { advanceDays, resetDemo, runInvoices, setDemoDate, simulateDay } from '../actions';
 import { currentEntity, currentYear, demoToday } from '@/lib/context';
 import { one, q } from '@/lib/db';
+import { CHANNEL_LABEL } from '@/lib/collection';
 import { fmt } from '@/lib/money';
 
 export const dynamic = 'force-dynamic';
 
-type Totals = { invoices: number; invoiced: number; collected: number; overdue: number; overdue_n: number };
+type Totals = { invoices: number; invoiced: number; collected: number; outstanding: number; overdue: number; overdue_n: number };
 
 export default async function Dashboard() {
   const user = await guard('dashboard');
@@ -17,14 +18,16 @@ export default async function Dashboard() {
 
   const t = await one<Totals>(
     `with x as (
-       select i.id, i.total, i.due_date,
-              coalesce((select sum(a.amount) from payment_allocation a where a.invoice_id = i.id), 0)::bigint as paid
+       select i.id, i.total, invoice_paid(i.id) as settled, invoice_overdue(i.id, $2::date) as overdue,
+              coalesce((select sum(a.amount) from payment_allocation a join payment p on p.id = a.payment_id
+                         where a.invoice_id = i.id and p.channel not in ('credit_note', 'family_credit')), 0)::bigint as paid
          from invoice i join term t on t.id = i.term_id and t.year_id = $3 where i.entity_id = $1)
      select count(*) as invoices,
             coalesce(sum(total), 0)::bigint as invoiced,
             coalesce(sum(paid), 0)::bigint as collected,
-            coalesce(sum(total - paid) filter (where due_date < $2::date and total > paid), 0)::bigint as overdue,
-            count(*) filter (where due_date < $2::date and total > paid) as overdue_n
+            coalesce(sum(total - settled), 0)::bigint as outstanding,
+            coalesce(sum(overdue), 0)::bigint as overdue,
+            count(*) filter (where overdue > 0) as overdue_n
        from x`, [entity.id, today, year.id]);
   const unidentified = await one<{ amount: number; n: number }>(
     `select coalesce(sum(amount), 0)::bigint as amount, count(*) as n
@@ -41,9 +44,9 @@ export default async function Dashboard() {
        from class cl left join enrolment e on e.class_id = cl.id and e.status = 'active'
       where cl.entity_id = $1 and cl.year_id = $2 group by cl.id, cl.name, cl.capacity, cl.level_id order by cl.level_id, cl.name`, [entity.id, year.id]);
   const channels = await q<{ channel: string; n: number; amount: number }>(
-    `select channel, count(*) as n, sum(amount)::bigint as amount from payment where entity_id = $1 group by channel order by 3 desc`, [entity.id]);
+    `select channel, count(*) as n, sum(amount)::bigint as amount from payment where entity_id = $1 and channel not in ('credit_note', 'family_credit') group by channel order by 3 desc`, [entity.id]);
 
-  const outstanding = t.invoiced - t.collected;
+  const outstanding = t.outstanding;
 
   return (
     <>
@@ -154,7 +157,7 @@ export default async function Dashboard() {
                 <thead><tr><th>Channel</th><th className="num">Payments</th><th className="num">Amount (THB)</th></tr></thead>
                 <tbody>
                   {channels.map((c) => (
-                    <tr key={c.channel}><td>{c.channel === 'bill_payment' ? 'QR bill payment' : 'Transfer'}</td><td className="num">{c.n}</td><td className="num">{fmt(c.amount)}</td></tr>
+                    <tr key={c.channel}><td>{CHANNEL_LABEL[c.channel] ?? c.channel}</td><td className="num">{c.n}</td><td className="num">{fmt(c.amount)}</td></tr>
                   ))}
                 </tbody>
               </table>

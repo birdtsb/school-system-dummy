@@ -30,6 +30,17 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ d
           and (select coalesce(sum(qty), 0) from stock_movement m where m.item_id = i.id) <= i.reorder_level`);
     if (c) badge.stock = `${c} items low`;
   }
+  if (has('approvals')) {
+    const c = (await one<{ n: number }>(
+      "select count(*) as n from approval_request where status = 'pending' and ($1::int is null or entity_id = $1) and (requested_by_id is null or requested_by_id <> $2)", [user.entity_id, user.id])).n;
+    if (c) badge.approvals = `${c} waiting`;
+  }
+  if (has('roster')) {
+    const c = await n(
+      `select count(*) as n from leave_request r join staff_assignment a on a.staff_id = r.staff_id and a.role = 'homeroom'
+        where r.entity_id = $1 and r.status = 'approved' and r.end_date >= $2::date and r.start_date <= $2::date + 14`, [entity.id, today]);
+    if (c) badge.roster = `${c} teachers on leave soon`;
+  }
   if (has('attendance')) {
     const c = await n(
       `select count(*) as n from class cl where cl.entity_id = $1 and cl.year_id = (select min(id) from academic_year)

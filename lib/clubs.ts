@@ -1,7 +1,8 @@
 // After-school clubs: scheduling, enrolment with waitlist, swaps, attendance, club invoices.
 
+import { closedDates } from './calendar';
 import { clubFee, overlaps, sessionDates } from './club-rules';
-import { log, nextNumber } from './collection';
+import { applyFamilyCredit, log, nextNumber } from './collection';
 import { getDb, type Queryable } from './db';
 import { addDays } from './money';
 
@@ -63,7 +64,8 @@ export async function createSlot(entityId: number, a: SlotInput): Promise<string
       `insert into club_slot (entity_id, club_id, term_id, weekday, start_time, end_time, room, instructor_id, capacity, fee_per_term)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
       [entityId, a.clubId, a.termId, a.weekday, a.startTime, a.endTime, a.room.trim(), a.instructorId, a.capacity, a.feePerTerm])).rows[0].id;
-    for (const date of sessionDates(term.start_date, term.end_date, a.weekday)) {
+    const closed = await closedDates(tx, entityId, term.start_date, term.end_date);
+    for (const date of sessionDates(term.start_date, term.end_date, a.weekday).filter((d) => !closed.has(d))) {
       await tx.query('insert into club_session (entity_id, slot_id, session_date, instructor_id) values ($1, $2, $3, $4)', [entityId, slotId, date, a.instructorId]);
     }
     await log(tx, 'club_slot_created', `${club.name} slot ${slotId}`);
@@ -340,6 +342,7 @@ export async function issueClubInvoices(entityId: number, termId: number, issueD
            values ($1, null, 'club', $2, $3, $4, $5, $6, 0, $6)`, [inv, l.description, l.r.fee_per_term, l.num, l.den, l.net]);
         await tx.query('update club_enrolment set invoice_id = $2 where id = $1', [l.r.enrolment_id, inv]);
       }
+      await applyFamilyCredit(tx, entityId, list[0].family_id, inv, issueDate);
     }
     await log(tx, 'club_invoice_run', `entity ${entityId} term ${termId}`, `${byChild.size} invoices`);
     return byChild.size;

@@ -10,7 +10,8 @@ export const ROLE_LABEL: Record<Role, string> = {
 
 export type AppKey =
   | 'home' | 'dashboard' | 'crm' | 'admissions' | 'students' | 'explore' | 'progression' | 'rollcall' | 'attendance'
-  | 'clubs' | 'club_attendance' | 'billing' | 'invoice_view' | 'stock' | 'hr' | 'payroll' | 'me' | 'search' | 'family';
+  | 'clubs' | 'club_attendance' | 'billing' | 'invoice_view' | 'stock' | 'hr' | 'payroll' | 'me' | 'search' | 'family'
+  | 'approvals' | 'calendar' | 'purchasing' | 'roster' | 'overview' | 'audit';
 
 type AppDef = { name: string; href: string; group: string; blurb: string; roles: Role[]; tile?: boolean };
 
@@ -28,12 +29,18 @@ export const APPS: Record<AppKey, AppDef> = {
   admissions: { name: 'Applications', href: '/applications', group: 'Admissions', blurb: 'Review, place and accept', roles: [...LEADERS, 'admin'], tile: true },
   clubs: { name: 'Clubs', href: '/clubs', group: 'Clubs', blurb: 'Time slots, sign-up, swaps and club invoices', roles: [...LEADERS, 'admin', 'finance'], tile: true },
   club_attendance: { name: 'My club sessions', href: '/clubs/mine', group: 'Clubs', blurb: 'Take attendance for the sessions you teach', roles: [...LEADERS, 'admin', 'finance', 'teacher', 'instructor'], tile: true },
+  overview: { name: 'Overview', href: '/overview', group: 'Management', blurb: 'The schools side by side: students, money, people', roles: LEADERS, tile: true },
+  approvals: { name: 'Approvals', href: '/approvals', group: 'Management', blurb: 'Discounts, credit notes, refunds, plans and purchases to decide', roles: [...LEADERS, 'finance'], tile: true },
+  audit: { name: 'Audit log', href: '/audit', group: 'Management', blurb: 'Who did what, and when', roles: LEADERS, tile: true },
   billing: { name: 'Billing', href: '/invoices', group: 'Finance', blurb: 'Invoices, collection and AR ageing', roles: [...LEADERS, 'finance'], tile: true },
   invoice_view: { name: 'Invoice', href: '/invoices', group: '', blurb: '', roles: [...LEADERS, 'finance', 'admin', 'parent'] },
   stock: { name: 'Shop and stock', href: '/stock', group: 'Finance', blurb: 'Uniforms and books: stock, sales and low-stock alerts', roles: [...LEADERS, 'admin', 'finance'], tile: true },
+  purchasing: { name: 'Purchasing', href: '/purchasing', group: 'Finance', blurb: 'Purchase requests and petty cash', roles: STAFF, tile: true },
   payroll: { name: 'Payroll input', href: '/hr/payroll', group: 'Finance', blurb: 'Base, club pay and unpaid leave for the accountant', roles: [...LEADERS, 'finance', 'hr'], tile: true },
+  roster: { name: 'Roster', href: '/roster', group: 'People', blurb: 'Who teaches which class, duties, and cover for leave', roles: [...LEADERS, 'admin', 'hr'], tile: true },
   hr: { name: 'HR', href: '/hr', group: 'People', blurb: 'Staff records, leave approvals and attendance', roles: [...LEADERS, 'hr'], tile: true },
   me: { name: 'My HR', href: '/me', group: 'People', blurb: 'Clock in, request leave, see your balance', roles: STAFF, tile: true },
+  calendar: { name: 'Calendar', href: '/calendar', group: 'School', blurb: 'Holidays, events and meetings for your classes', roles: [...STAFF, 'parent'], tile: true },
   family: { name: 'My family', href: '/my', group: 'Family', blurb: 'Your children, invoices and clubs', roles: ['parent'], tile: true },
   search: { name: 'Search', href: '/search', group: '', blurb: '', roles: [...LEADERS, 'admin', 'finance', 'hr'] },
   dashboard: { name: 'Demo walkthrough', href: '/dashboard', group: 'Demo', blurb: 'Step-by-step tour and the demo clock', roles: [...LEADERS, 'admin', 'finance'], tile: true },

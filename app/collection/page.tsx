@@ -1,15 +1,17 @@
 import Link from 'next/link';
 import { guard } from '@/lib/auth';
 import { matchLine, nonReceipt, simulateDay } from '../actions';
+import { matchCounterDepositAction } from '../finance-actions';
+import { unbankedTakings } from '@/lib/finance';
 import { currentEntity } from '@/lib/context';
-import { one, q } from '@/lib/db';
+import { getDb, one, q } from '@/lib/db';
 import { fmt } from '@/lib/money';
 
 export const dynamic = 'force-dynamic';
 
 type Line = { id: number; txn_at: string; amount: number; description: string };
 type Suggestion = { id: number; number: string; child: string; due: number };
-type Control = { credits: number; receipts: number; unidentified: number; non_receipt: number; lines: number };
+type Control = { credits: number; receipts: number; unidentified: number; non_receipt: number; lines: number; fees: number };
 type Recent = { txn_at: string; amount: number; description: string; classification: string; method: string | null; receipt: string | null; note: string | null };
 
 export default async function Collection({ searchParams }: { searchParams: Promise<{ msg?: string }> }) {
@@ -29,6 +31,7 @@ export default async function Collection({ searchParams }: { searchParams: Promi
   const control = await one<Control>(
     `select count(*) as lines,
             coalesce(sum(amount), 0)::bigint as credits,
+            coalesce(sum(fee), 0)::bigint as fees,
             coalesce(sum(amount) filter (where classification = 'receipt'), 0)::bigint as receipts,
             coalesce(sum(amount) filter (where classification = 'unmatched'), 0)::bigint as unidentified,
             coalesce(sum(amount) filter (where classification = 'non_receipt'), 0)::bigint as non_receipt
@@ -44,7 +47,10 @@ export default async function Collection({ searchParams }: { searchParams: Promi
       where l.entity_id = $1 and l.classification <> 'unmatched'
       order by l.id desc limit 15`, [entity.id]);
 
-  const balanced = control.credits === confirmed.amount + control.unidentified + control.non_receipt;
+  const takings = await unbankedTakings(await getDb(), entity.id);
+  const waiting = (ch: string) => takings.find((t) => t.channel === ch);
+  // A card settlement arrives net of the bank's fee, so the fee is added back to compare like with like.
+  const balanced = control.credits + control.fees === confirmed.amount + control.unidentified + control.non_receipt;
 
   return (
     <>
@@ -61,6 +67,7 @@ export default async function Collection({ searchParams }: { searchParams: Promi
           <div className="card"><div className="k">Statement credits</div><div className="v">{fmt(control.credits)}</div><div className="n">{control.lines} lines</div></div>
           <div className="card"><div className="k">Confirmed payments</div><div className="v">{fmt(confirmed.amount)}</div><div className="n">matched to receipts</div></div>
           <div className="card"><div className="k">Unidentified receipts</div><div className="v">{fmt(control.unidentified)}</div><div className="n">held as liability</div></div>
+          <div className="card"><div className="k">Card fees</div><div className="v">{fmt(control.fees)}</div><div className="n">kept by the bank on settlement</div></div>
           <div className="card"><div className="k">Non-receipt credits</div><div className="v">{fmt(control.non_receipt)}</div><div className="n">interest and the like</div></div>
           <div className="card">
             <div className="k">Control</div>
@@ -69,6 +76,16 @@ export default async function Collection({ searchParams }: { searchParams: Promi
           </div>
         </div>
       </div>
+
+      {takings.length > 0 && (
+        <div className="panel">
+          <h2>Counter takings not yet at the bank</h2>
+          <div className="row">
+            {takings.map((t) => <span key={t.channel} className="pill warn">{t.channel === 'cash' ? 'Cash' : 'Card'}: {t.n} receipts, THB {fmt(t.total)}</span>)}
+            <span className="muted small">Receipts are already issued. These are matched when the deposit or card settlement shows on the statement.</span>
+          </div>
+        </div>
+      )}
 
       <div className="panel scroll">
         <h2>Exception queue ({queue.length})</h2>
@@ -84,7 +101,14 @@ export default async function Collection({ searchParams }: { searchParams: Promi
                     <td className="num">{fmt(l.amount)}</td>
                     <td>{l.description}</td>
                     <td>
-                      {suggestions.length === 0 ? <span className="muted">No open invoice for this amount</span> : suggestions.map((s) => (
+                      {['cash', 'card'].filter((ch) => waiting(ch) && l.description.startsWith(ch === 'cash' ? 'CASH DEPOSIT' : 'CARD SETTLEMENT')).map((ch) => (
+                        <form action={matchCounterDepositAction} key={ch} className="suggest">
+                          <input type="hidden" name="lineId" value={l.id} /><input type="hidden" name="channel" value={ch} />
+                          <button className="btn small">Match</button>
+                          <span>{waiting(ch)!.n} {ch} receipts, THB {fmt(waiting(ch)!.total)}{ch === 'card' && waiting(ch)!.total > l.amount ? `, fee ${fmt(waiting(ch)!.total - l.amount)}` : ''}</span>
+                        </form>
+                      ))}
+                      {l.description.startsWith('CASH DEPOSIT') || l.description.startsWith('CARD SETTLEMENT') ? null : suggestions.length === 0 ? <span className="muted">No open invoice for this amount</span> : suggestions.map((s) => (
                         <form action={matchLine} key={s.id} className="suggest">
                           <input type="hidden" name="lineId" value={l.id} />
                           <input type="hidden" name="invoiceId" value={s.id} />

@@ -1,6 +1,6 @@
 // Shop and stock: uniforms, books and other items. A sale is an invoice, like everything else that is billed.
 
-import { log, nextNumber } from './collection';
+import { applyFamilyCredit, log, nextNumber } from './collection';
 import { getDb } from './db';
 import { addDays } from './money';
 
@@ -65,6 +65,7 @@ export async function sellToChild(entityId: number, childId: number, lines: { it
         "insert into stock_movement (entity_id, item_id, qty, kind, invoice_id, note, moved_at, moved_by) values ($1, $2, $3, 'sale', $4, null, $5, $6)",
         [entityId, p.item.id, -p.qty, invoiceId, now, by]);
     }
+    await applyFamilyCredit(tx, entityId, child.family_id, invoiceId, today);
     await log(tx, 'shop_sale', `invoice ${invoiceId}`, `${picked.length} lines`);
     return { invoiceId };
   });

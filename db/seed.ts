@@ -289,7 +289,11 @@ export async function seed(db: PGlite): Promise<void> {
           kind === 'teacher' || position === 'School director' ? "Teachers' welfare fund" : 'Social security',
           `08${Math.floor(10000000 + rnd() * 89999999)}`, `${name.toLowerCase().replace(/[^a-z]/g, '')}@example.com`])).rows[0].id;
       staffId[name] = id;
-      if (kind === 'teacher') await db.query('update class set homeroom_staff_id = $1 where id = $2', [id, rooms[teacherNo++].id]);
+      if (kind === 'teacher') {
+        const room = rooms[teacherNo++].id;
+        await db.query('update class set homeroom_staff_id = $1 where id = $2', [id, room]);
+        await db.query("insert into staff_assignment (entity_id, staff_id, class_id, role) values ($1, $2, $3, 'homeroom')", [entityId, id, room]);
+      }
       await db.query('update instructor set staff_id = $1 where entity_id = $2 and name = $3 and kind = $4', [id, entityId, name, 'staff']);
     }
   }
@@ -373,4 +377,80 @@ export async function seed(db: PGlite): Promise<void> {
       'insert into app_user (username, password_hash, display_name, role, entity_id, staff_id, instructor_id, family_id) values ($1, $2, $3, $4, $5, $6, $7, $8)',
       [username, pw, name, role, entityId, sId, iId, fId]);
   }
+
+  // ------------------------------------------------------------------- calendar
+  // title, detail, first day, last day, time, kind, audience, level code, class name, closes the school
+  const events: [string, string | null, string, string, string | null, string, string, string | null, string | null, boolean][] = [
+    ['Parent orientation', 'Meet the teachers and see the classrooms', '2027-05-14', '2027-05-14', '09:00', 'meeting', 'school', null, null, false],
+    ["Queen's Birthday", null, '2027-06-03', '2027-06-03', null, 'holiday', 'school', null, null, true],
+    ['Class photo day', 'Full uniform please', '2027-06-11', '2027-06-11', '09:30', 'event', 'class', null, 'N/1', false],
+    ['Field trip to the zoo', 'Bus leaves at 08:30. Packed lunch provided', '2027-06-18', '2027-06-18', '08:30', 'event', 'level', 'K3', null, false],
+    ['Staff training day', 'No classes. Staff meet in the hall', '2027-07-16', '2027-07-16', null, 'holiday', 'school', null, null, true],
+    ['Training: first aid refresher', 'Hall, all teaching staff', '2027-07-16', '2027-07-16', '09:00', 'meeting', 'staff', null, null, false],
+    ["King's Birthday", null, '2027-07-28', '2027-07-28', null, 'holiday', 'school', null, null, true],
+    ["Mother's Day celebration", 'Mothers are invited to the morning assembly', '2027-08-11', '2027-08-11', '08:30', 'event', 'school', null, null, false],
+    ["Mother's Day", null, '2027-08-12', '2027-08-12', null, 'holiday', 'school', null, null, true],
+    ['Parent-teacher meetings', 'Book a slot with your homeroom teacher', '2027-09-10', '2027-09-10', '13:00', 'meeting', 'school', null, null, false],
+    ['Term reports due from teachers', null, '2027-09-24', '2027-09-24', null, 'deadline', 'staff', null, null, false],
+  ];
+  for (const entityId of [1, 2]) {
+    for (const [title, detail, start, end, time, kind, audience, levelCode, className, closes] of events) {
+      await db.query(
+        `insert into calendar_event (entity_id, title, detail, start_date, end_date, start_time, kind, audience, level_id, class_id, closes_school, created_by)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, (select id from level where code = $9),
+                 (select id from class where entity_id = $1 and year_id = 1 and name = $10), $11, 'School office')`,
+        [entityId, title, detail, start, end, time, kind, audience, levelCode, className, closes]);
+    }
+  }
+  await db.exec(`
+    update club_session cs set status = 'cancelled', note = 'School closed: ' || e.title
+      from calendar_event e
+     where e.entity_id = cs.entity_id and e.closes_school and e.audience = 'school' and cs.session_date between e.start_date and e.end_date;
+  `);
+
+  // ---------------------------------------------------------------------- roster
+  for (const entityId of [1, 2]) {
+    const teachers = (await db.query<{ id: number; name: string }>("select id, name from staff where entity_id = $1 and kind = 'teacher' order by id", [entityId])).rows;
+    const helper = (await db.query<{ id: number }>("select id from staff where entity_id = $1 and kind = 'support' order by id limit 1", [entityId])).rows[0];
+    await db.query(
+      "insert into staff_assignment (entity_id, staff_id, class_id, role) select $1, $2, id, 'assistant' from class where entity_id = $1 and year_id = 1 order by id limit 1", [entityId, helper.id]);
+    let n = 0;
+    for (const [name, start, end] of [['Morning gate', '07:15', '08:00'], ['Lunch supervision', '11:30', '12:15'], ['Afternoon gate', '15:00', '15:45']]) {
+      const duty = (await db.query<{ id: number }>(
+        'insert into duty (entity_id, term_id, name, start_time, end_time) values ($1, $2, $3, $4, $5) returning id', [entityId, term1.id, name, start, end])).rows[0].id;
+      for (let weekday = 1; weekday <= 5; weekday++) {
+        // Kru Ploy on the Monday afternoon gate clashes with her Phonics club, to show the warning.
+        const who = name === 'Afternoon gate' && weekday === 1 && staffId['Kru Ploy'] && entityId === 1 ? staffId['Kru Ploy'] : teachers[n++ % teachers.length].id;
+        await db.query('insert into duty_assignment (duty_id, weekday, staff_id) values ($1, $2, $3)', [duty, weekday, who]);
+      }
+    }
+  }
+
+  // ------------------------------------------------- purchase requests, petty cash
+  const uid = async (username: string) => (await db.query<{ id: number }>('select id from app_user where username = $1', [username])).rows[0].id;
+  await db.exec(`
+    insert into petty_cash_txn (entity_id, txn_date, kind, amount, category, description, recorded_by) values
+      (1, '2027-04-01', 'float', 1000000, null, 'Opening float', 'Khun Fon'),
+      (1, '2027-04-02', 'out', -38000, 'Office', 'Printer paper, two reams', 'Khun Fon'),
+      (1, '2027-04-02', 'out', -65000, 'Kitchen', 'Fruit for the week', 'Khun Fon'),
+      (1, '2027-04-05', 'out', -24000, 'Classroom supplies', 'Glue sticks and tape', 'Khun Fon'),
+      (2, '2027-04-01', 'float', 800000, null, 'Opening float', 'Khun Pim');
+  `);
+  const pr = async (
+    number: string, username: string, name: string, category: string, description: string, supplier: string | null, amount: number, needs: string, status: string,
+  ) => {
+    const approval = (await db.query<{ id: number }>(
+      `insert into approval_request (entity_id, kind, title, amount, payload, reason, needs_role, requested_by_id, requested_by, requested_at, status, decided_by, decided_at)
+       values (1, 'purchase_request', $1, $2, $3, $4, $5, $6, $7, '2027-04-02 10:00:00', $8, $9, $10) returning id`,
+      [`${number}: ${description} (${category})`, baht(amount), JSON.stringify({ number }), supplier ? `Supplier: ${supplier}` : 'No supplier named', needs, await uid(username), name,
+        status === 'pending' ? 'pending' : 'approved', status === 'pending' ? null : 'Khun Siri', status === 'pending' ? null : '2027-04-02 15:00:00'])).rows[0].id;
+    await db.query(
+      `insert into purchase_request (entity_id, number, requested_by_id, requested_by, requested_on, category, description, supplier, amount, needed_by, status, approval_id)
+       values (1, $1, $2, $3, '2027-04-02', $4, $5, $6, $7, '2027-05-10', $8, $9)`,
+      [number, await uid(username), name, category, description, supplier, baht(amount), status, approval]);
+  };
+  await pr('A-PR-27-0001', 'teacher.a', 'Kru Ploy', 'Teaching materials', 'Art paper and paint for K3', 'Craft House', 2400, 'director', 'pending');
+  await pr('A-PR-27-0002', 'admin.a', 'Khun Mai', 'Maintenance', 'Replace the soft flooring in the playground', 'PlaySafe Co.', 26000, 'owner', 'pending');
+  await pr('A-PR-27-0003', 'admin.a', 'Khun Mai', 'Maintenance', 'Hallway light fittings', 'Bright Electric', 6800, 'director', 'approved');
+  await db.query("insert into document_sequence (entity_id, doc_type, next_no) values (1, 'purchase_request', 4)");
 }

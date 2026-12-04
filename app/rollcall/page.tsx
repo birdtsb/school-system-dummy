@@ -15,7 +15,7 @@ export default async function RollCallHome({ searchParams }: { searchParams: Pro
   const { date: dateParam } = await searchParams;
   const date = /^\d{4}-\d{2}-\d{2}$/.test(dateParam ?? '') ? dateParam! : today;
 
-  const classes = await rollCallClasses(user, entity.id, year.id);
+  const classes = await rollCallClasses(user, entity.id, year.id, date);
   if (user.role === 'teacher' && classes.length === 1) redirect(`/rollcall/${classes[0].id}?date=${date}`);
   const done = await q<{ class_id: number; submitted_at: string; submitted_by: string; present: number; total: number }>(
     `select r.class_id, r.submitted_at, r.submitted_by,
@@ -38,7 +38,7 @@ export default async function RollCallHome({ searchParams }: { searchParams: Pro
             return (
               <Link key={c.id} href={`/rollcall/${c.id}?date=${date}`} className="tile">
                 <div className="tile-name">{c.name}</div>
-                <div className="tile-blurb">{c.teacher ?? 'No homeroom teacher'}</div>
+                <div className="tile-blurb">{c.teacher ?? 'No homeroom teacher'}{c.covering ? ' · you are covering today' : ''}</div>
                 {d ? <span className="pill good">{d.present} of {d.total} in · {d.submitted_at.slice(11, 16)}</span> : <span className="pill warn">not taken</span>}
               </Link>
             );

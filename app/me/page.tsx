@@ -21,6 +21,14 @@ export default async function Me({ searchParams }: { searchParams: Promise<{ msg
   const requests = await q<{ id: number; type: string; start_date: string; end_date: string; days: number; status: string; reason: string; decided_by: string | null }>(
     `select r.id, t.name as type, r.start_date, r.end_date, r.days::float as days, r.status, r.reason, r.decided_by
        from leave_request r join leave_type t on t.id = r.leave_type_id where r.staff_id = $1 order by r.created_at desc, r.id desc`, [user.staff_id]);
+  const myClasses = await q<{ name: string; role: string; year: string }>(
+    `select cl.name, a.role, y.name as year from staff_assignment a join class cl on cl.id = a.class_id join academic_year y on y.id = cl.year_id where a.staff_id = $1 order by y.name, cl.name`, [user.staff_id]);
+  const myDuties = await q<{ name: string; weekday: number; start_time: string; end_time: string; term: string }>(
+    `select d.name, a.weekday, d.start_time, d.end_time, y.name || ' ' || t.name as term
+       from duty_assignment a join duty d on d.id = a.duty_id join term t on t.id = d.term_id join academic_year y on y.id = t.year_id
+      where a.staff_id = $1 order by t.start_date, a.weekday, d.start_time`, [user.staff_id]);
+  const covering = await q<{ name: string; cover_date: string }>(
+    'select cl.name, c.cover_date from class_cover c join class cl on cl.id = c.class_id where c.staff_id = $1 and c.cover_date >= $2::date order by c.cover_date', [user.staff_id, today]);
   const teaches = await one<{ n: number }>('select count(*) as n from instructor where staff_id = $1 and active', [user.staff_id]);
 
   return (
@@ -44,6 +52,17 @@ export default async function Me({ searchParams }: { searchParams: Promise<{ msg
           {teaches.n > 0 && <Link href="/clubs/mine" className="btn ghost">My club sessions</Link>}
         </div>
         <p className="muted small" style={{ marginBottom: 0 }}>A clock-in after {LATE_AFTER} counts as late. The time is your device&apos;s real time on the demo date.</p>
+      </div>
+
+      <div className="panel">
+        <h2>My roster</h2>
+        <dl className="kv">
+          <dt>Classes</dt><dd>{myClasses.length ? myClasses.map((c) => `${c.name} (${c.role.replace('_', '-')}, ${c.year})`).join(' · ') : 'none'}</dd>
+          <dt>Duties</dt>
+          <dd>{myDuties.length ? myDuties.map((d, i) => <div key={i}>{['', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'][d.weekday]} {d.start_time}–{d.end_time} · {d.name} <span className="muted small">{d.term}</span></div>) : 'none'}</dd>
+          {covering.length > 0 && <><dt>Covering</dt><dd>{covering.map((c) => `${c.name} on ${c.cover_date}`).join(' · ')}</dd></>}
+        </dl>
+        <p className="small" style={{ marginBottom: 0 }}><Link href="/calendar">School calendar</Link> · <Link href="/purchasing">Ask to buy something</Link></p>
       </div>
 
       <div className="panel scroll">

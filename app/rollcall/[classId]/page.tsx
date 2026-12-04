@@ -3,6 +3,7 @@ import { notFound } from 'next/navigation';
 import { saveRollCallAction } from '../../ops-actions';
 import { rollCallClasses } from '@/lib/access';
 import { classRegister, isWeekend } from '@/lib/attendance';
+import { closureOn } from '@/lib/calendar';
 import { guard } from '@/lib/auth';
 import { currentEntity, currentYear, demoToday } from '@/lib/context';
 import { getDb, one } from '@/lib/db';
@@ -20,12 +21,13 @@ export default async function ClassRegister({ params, searchParams }: { params: 
   const today = await demoToday();
   const date = /^\d{4}-\d{2}-\d{2}$/.test(dateParam ?? '') ? dateParam! : today;
 
-  const allowed = await rollCallClasses(user, entity.id, year.id);
+  const allowed = await rollCallClasses(user, entity.id, year.id, date);
   const cls = allowed.find((c) => c.id === Number(classId));
   if (!cls) notFound();
   const register = await classRegister(await getDb(), cls.id, date);
   const taken = await one<{ submitted_by: string; submitted_at: string }>('select submitted_by, submitted_at from roll_call where class_id = $1 and att_date = $2::date', [cls.id, date]);
   const count = (s: string) => register.filter((r) => r.status === s).length;
+  const closure = await closureOn(await getDb(), entity.id, date);
 
   return (
     <div className="register">
@@ -35,6 +37,7 @@ export default async function ClassRegister({ params, searchParams }: { params: 
       {msg && <div className="msg">{msg}</div>}
       {err && <div className="err">{err}</div>}
       {isWeekend(date) && <div className="err">This date is a weekend. There is no register to take.</div>}
+      {closure && <div className="err">The school is closed on this date ({closure}). There is no register to take.</div>}
       {taken && (
         <div className="panel">
           Taken by {taken.submitted_by} at {taken.submitted_at.slice(11, 16)}: {count('present')} present, {count('late')} late, {count('absent')} absent, {count('leave')} on leave.

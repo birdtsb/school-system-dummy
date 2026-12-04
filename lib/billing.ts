@@ -26,7 +26,12 @@ export type BillingInput = {
   siblingRank: number; // 1 = first child in the family, 2 = second, ...
   subsidyEligible: boolean;
   subsidyAmount: number; // satang per term
+  staffChild?: boolean; // a child of a member of staff
+  extraDiscounts?: ExtraDiscount[]; // approved entitlements: scholarship, hardship, other
 };
+
+/** An approved discount on tuition: a percentage of it, or a fixed sum per term. */
+export type ExtraDiscount = { label: string; percent?: number | null; amount?: number | null };
 
 export type Line = {
   feeItemId: number | null;
@@ -43,6 +48,7 @@ export type Line = {
 
 export const PRORATION_ROUNDING = 100_00; // nearest THB 100 (spec O3)
 export const SIBLING_DISCOUNT_PCT = 5; // placeholder rule (spec B4)
+export const STAFF_CHILD_DISCOUNT_PCT = 30; // placeholder rule (spec B4)
 
 /** Teaching weeks left in the term for a child starting on `startDate` (spec B3). */
 export function remainingWeeks(termStart: string, termWeeks: number, startDate: string): number {
@@ -66,13 +72,25 @@ export function computeInvoiceLines(input: BillingInput): Line[] {
       ? roundTo((item.amount * weeks) / input.termWeeks, PRORATION_ROUNDING)
       : item.amount;
 
-    // B4: rule-based sibling discount on tuition, second child onward.
+    // B4: discounts on tuition. Rule-based ones (sibling, staff child) apply by themselves;
+    // approved entitlements follow. Each is worked out on the charged tuition, and together
+    // they can never exceed it.
     let discount = 0;
-    let discountReason: string | null = null;
-    if (item.declaredCategory === 'tuition' && input.siblingRank >= 2) {
-      discount = roundTo((gross * SIBLING_DISCOUNT_PCT) / 100, 100);
-      discountReason = `Sibling discount ${SIBLING_DISCOUNT_PCT}%`;
+    const reasons: string[] = [];
+    if (item.declaredCategory === 'tuition') {
+      const add = (amount: number, label: string) => {
+        const room = gross - discount;
+        const take = Math.min(room, Math.max(0, amount));
+        if (take > 0) { discount += take; reasons.push(label); }
+      };
+      if (input.siblingRank >= 2) add(roundTo((gross * SIBLING_DISCOUNT_PCT) / 100, 100), `Sibling discount ${SIBLING_DISCOUNT_PCT}%`);
+      if (input.staffChild) add(roundTo((gross * STAFF_CHILD_DISCOUNT_PCT) / 100, 100), `Staff child ${STAFF_CHILD_DISCOUNT_PCT}%`);
+      for (const d of input.extraDiscounts ?? []) {
+        if (d.percent) add(roundTo((gross * d.percent) / 100, 100), `${d.label} ${d.percent}%`);
+        else if (d.amount) add(d.amount, d.label);
+      }
     }
+    const discountReason = reasons.length ? reasons.join(' + ') : null;
 
     lines.push({
       feeItemId: item.feeItemId,

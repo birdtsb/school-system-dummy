@@ -1,7 +1,9 @@
 import Link from 'next/link';
 import { guard } from '@/lib/auth';
-import { demoToday } from '@/lib/context';
-import { one, q } from '@/lib/db';
+import { eventsFor } from '@/lib/calendar';
+import { currentEntity, currentYear, demoToday } from '@/lib/context';
+import { getDb, one, q } from '@/lib/db';
+import { addDays } from '@/lib/money';
 import { fmt } from '@/lib/money';
 
 export const dynamic = 'force-dynamic';
@@ -24,6 +26,7 @@ export default async function MyFamily() {
     `select i.id, i.number, i.kind, c.name as child, i.total, i.due_date,
             coalesce((select sum(a.amount) from payment_allocation a where a.invoice_id = i.id), 0)::bigint as paid
        from invoice i join child c on c.id = i.child_id where i.family_id = $1 order by i.id desc`, [user.family_id]);
+  const coming = (await eventsFor(await getDb(), user, (await currentEntity()).id, (await currentYear()).id, today, addDays(today, 60))).slice(0, 6);
   const owed = invoices.reduce((s, i) => s + i.total - i.paid, 0);
 
   return (
@@ -42,6 +45,15 @@ export default async function MyFamily() {
           </Link>
         ))}
         <div className="card"><div className="k">To pay</div><div className="v">{fmt(owed)}</div><div className="n">THB across {invoices.filter((i) => i.total > i.paid).length} invoices</div></div>
+      </div>
+
+      <div className="panel">
+        <div className="row" style={{ justifyContent: 'space-between' }}><h2 style={{ margin: 0 }}>Coming up</h2><Link href="/calendar" className="btn small ghost">Calendar</Link></div>
+        {coming.length === 0 ? <p className="muted">Nothing in the next two months.</p> : coming.map((e, i) => (
+          <div key={i} className="row" style={{ padding: '5px 0' }}>
+            <span className="muted" style={{ minWidth: 92 }}>{e.start_date}</span><strong>{e.title}</strong><span className="muted small">{e.who}{e.closes_school ? ' · school closed' : ''}</span>
+          </div>
+        ))}
       </div>
 
       <div className="panel scroll">

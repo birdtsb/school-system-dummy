@@ -238,3 +238,15 @@ a.dot:hover { outline: 2px solid var(--ink); outline-offset: 1px; }
 .kid-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .pill { background: var(--bg); color: var(--muted); }
 .reg-row input.reg-note { width: 100%; }
+
+/* Calendar */
+.cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.cal-head { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; padding: 2px 4px; }
+.cal-cell { min-height: 92px; border: 1px solid var(--line); border-radius: 8px; padding: 4px; display: flex; flex-direction: column; gap: 3px; background: var(--card); }
+.cal-cell.blank { border-color: transparent; background: transparent; }
+.cal-cell.weekend { background: var(--bg); }
+.cal-cell.closed { background: var(--bad-soft); }
+.cal-cell.today { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.cal-day { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.chip.pill { white-space: normal; border-radius: 6px; padding: 2px 5px; font-size: 11px; line-height: 1.25; text-align: left; }
+@media (max-width: 720px) { .cal-grid-wrap { display: none; } }

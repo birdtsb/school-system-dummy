@@ -1,5 +1,6 @@
 // Daily attendance: the class register for children, and clock-in for staff.
 
+import { closureOn } from './calendar';
 import { getDb, type Queryable } from './db';
 
 export const STUDENT_STATUS = ['present', 'late', 'absent', 'leave'] as const;
@@ -32,6 +33,8 @@ export async function saveRollCall(entityId: number, classId: number, date: stri
   return db.transaction(async (tx) => {
     const cls = (await tx.query<{ id: number }>('select id from class where id = $1 and entity_id = $2', [classId, entityId])).rows[0];
     if (!cls) return 'Class not found.';
+    const closed = await closureOn(tx, entityId, date);
+    if (closed) return `The school is closed that day: ${closed}.`;
     const register = await classRegister(tx, classId, date);
     if (register.length === 0) return 'No children are enrolled in this class on that date.';
     for (const r of register) {
@@ -53,6 +56,7 @@ export async function saveRollCall(entityId: number, classId: number, date: stri
 export async function simulateRollCall(entityId: number, yearId: number, date: string, now: string): Promise<number> {
   if (isWeekend(date)) return 0;
   const db = await getDb();
+  if (await closureOn(db, entityId, date)) return 0;
   const classes = (await db.query<{ id: number; teacher: string | null }>(
     `select cl.id, st.name as teacher from class cl left join staff st on st.id = cl.homeroom_staff_id
       where cl.entity_id = $1 and cl.year_id = $2
@@ -115,6 +119,7 @@ export async function clock(entityId: number, staffId: number, date: string, tim
 export async function simulateStaffDay(entityId: number, date: string): Promise<number> {
   if (isWeekend(date)) return 0;
   const db = await getDb();
+  if (await closureOn(db, entityId, date)) return 0;
   let n = 0;
   for (const s of await staffDay(db, entityId, date)) {
     if (s.state !== 'not in') continue;

@@ -82,4 +82,24 @@ describe('invoice lines', () => {
     const lines = computeInvoiceLines({ ...base, siblingRank: 2, termWeeks: 19, startDate: '2027-06-07', subsidyEligible: true, subsidyAmount: 7_500_00 });
     for (const l of lines) expect(Number.isInteger(l.net)).toBe(true);
   });
+
+  it('gives a staff child 30% off tuition, on top of the sibling discount', () => {
+    const lines = computeInvoiceLines({ ...base, siblingRank: 2, staffChild: true });
+    expect(lines[0].discount).toBe(2_250_00 + 13_500_00);
+    expect(lines[0].discountReason).toBe('Sibling discount 5% + Staff child 30%');
+  });
+
+  it('applies an approved percentage and a fixed-sum entitlement', () => {
+    const pct = computeInvoiceLines({ ...base, extraDiscounts: [{ label: 'Scholarship', percent: 20 }] });
+    expect(pct[0].discount).toBe(9_000_00);
+    expect(pct[0].discountReason).toBe('Scholarship 20%');
+    const fixed = computeInvoiceLines({ ...base, extraDiscounts: [{ label: 'Hardship support', amount: 5_000_00 }] });
+    expect(fixed[0].net).toBe(40_000_00);
+  });
+
+  it('never discounts more than the tuition charged', () => {
+    const lines = computeInvoiceLines({ ...base, staffChild: true, extraDiscounts: [{ label: 'Scholarship', percent: 100 }] });
+    expect(lines[0].net).toBe(0);
+    expect(lines[1].discount).toBe(0); // meals untouched
+  });
 });

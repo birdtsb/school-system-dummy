@@ -8,6 +8,7 @@ import { acceptApplication, setApplicationStatus, submitApplication, validateApp
 import { cancelSession, createSlot, enrolInClub, issueClubInvoices, makeUpSession, saveAttendance, simulateAttendance, swapSlot, withdrawFromClub } from '@/lib/clubs';
 import { canTeachSession } from '@/lib/access';
 import { canSeeEntity, guard, type User } from '@/lib/auth';
+import { amountToAsk } from '@/lib/finance';
 import { issueLetter, recordExit } from '@/lib/students';
 import { currentEntity, currentYear, demoToday } from '@/lib/context';
 import { addLeadNote, createLead, saveQuestionnaire, setLeadStage, validateLead, type LeadInput, type Questionnaire, type Stage } from '@/lib/crm';
@@ -141,7 +142,8 @@ export async function payInvoiceByQr(formData: FormData) {
   const entity = await currentEntity();
   const invoiceId = Number(formData.get('invoiceId'));
   if (user.role === 'parent' && !(await one<{ id: number }>('select id from invoice where id = $1 and family_id = $2', [invoiceId, user.family_id]))) redirect('/?denied=1');
-  await simulateQrPayment(entity.id, invoiceId, await demoToday());
+  const today = await demoToday();
+  await simulateQrPayment(entity.id, invoiceId, today, await amountToAsk(await getDb(), invoiceId, today));
   refresh();
   redirect(`/invoices/${invoiceId}`);
 }
