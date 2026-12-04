@@ -9,7 +9,7 @@ export function overlaps(aStart: string, aEnd: string, bStart: string, bEnd: str
   return aStart < bEnd && bStart < aEnd;
 }
 
-/** Every date in the term that falls on the weekday (1 = Monday). No holiday calendar in the dummy. */
+/** Every date in a range that falls on the weekday (1 = Monday). The caller leaves out days the school is closed. */
 export function sessionDates(termStart: string, termEnd: string, weekday: number): string[] {
   const first = new Date(termStart + 'T00:00:00Z').getUTCDay(); // 0 = Sunday
   let date = addDays(termStart, (weekday - first + 7) % 7);
@@ -25,8 +25,8 @@ export function sessionDates(termStart: string, termEnd: string, weekday: number
  * Club fee for a child (DUMMY RULE): the full term fee, or pro rata by sessions left when the
  * child joins after the first session, rounded to the nearest THB 100.
  */
-export function clubFee(feePerTerm: number, remainingSessions: number, totalSessions: number): number {
+export function clubFee(feePerTerm: number, remainingSessions: number, totalSessions: number, rounding = 100_00): number {
   if (totalSessions <= 0 || remainingSessions >= totalSessions) return feePerTerm;
   if (remainingSessions <= 0) return 0;
-  return roundTo((feePerTerm * remainingSessions) / totalSessions, 100_00);
+  return roundTo((feePerTerm * remainingSessions) / totalSessions, rounding);
 }

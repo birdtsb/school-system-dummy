@@ -3,7 +3,8 @@
 import { log, nextNumber } from './collection';
 import { getDb, type Queryable } from './db';
 import { createApproval, type Person } from './finance';
-import { PETTY_CASH_NO_REQUEST_LIMIT, requiredRole } from './finance-rules';
+import { requiredRole } from './finance-rules';
+import { rulesFor } from './settings';
 import { fmt } from './money';
 
 export const CATEGORIES = ['Teaching materials', 'Classroom supplies', 'Maintenance', 'Kitchen', 'Office', 'Events', 'Uniform and book stock'];
@@ -17,11 +18,12 @@ export async function createPurchaseRequest(
   const db = await getDb();
   return db.transaction(async (tx) => {
     const entity = (await tx.query<{ code: string }>('select code from entity where id = $1', [entityId])).rows[0];
+    const rules = await rulesFor(tx, entityId);
     const seq = await nextNumber(tx, entityId, 'purchase_request');
     const number = `${entity.code}-PR-${today.slice(2, 4)}-${String(seq).padStart(4, '0')}`;
     const approval = await createApproval(tx, {
       entityId, kind: 'purchase_request', title: `${number}: ${a.description.trim()} (${a.category})`, amount: a.amount,
-      payload: { number }, reason: a.supplier.trim() ? `Supplier: ${a.supplier.trim()}` : 'No supplier named', needs: requiredRole('purchase_request', { amount: a.amount }),
+      payload: { number }, reason: a.supplier.trim() ? `Supplier: ${a.supplier.trim()}` : 'No supplier named', needs: requiredRole('purchase_request', { amount: a.amount }, rules),
     }, who, now);
     await tx.query(
       `insert into purchase_request (entity_id, number, requested_by_id, requested_by, requested_on, category, description, supplier, amount, needed_by, approval_id)
@@ -62,11 +64,12 @@ export async function markPurchased(entityId: number, requestId: number, actual:
 /** A small expense straight from petty cash. Above the limit it needs a purchase request first. */
 export async function pettyCashOut(entityId: number, amount: number, category: string, description: string, date: string, by: string): Promise<string | null> {
   if (!(amount > 0)) return 'Enter the amount.';
-  if (amount > PETTY_CASH_NO_REQUEST_LIMIT) return `Anything over THB ${fmt(PETTY_CASH_NO_REQUEST_LIMIT)} needs a purchase request first.`;
   if (!CATEGORIES.includes(category)) return 'Choose a category.';
   if (!description.trim()) return 'Say what it was for.';
   const db = await getDb();
   return db.transaction(async (tx) => {
+    const limit = (await rulesFor(tx, entityId)).pettyCashLimit;
+    if (amount > limit) return `Anything over THB ${fmt(limit)} needs a purchase request first.`;
     const { balance } = await pettyCashBalance(tx, entityId);
     if (amount > balance) return `Petty cash holds only THB ${fmt(balance)}.`;
     await tx.query(`insert into petty_cash_txn (entity_id, txn_date, kind, amount, category, description, recorded_by) values ($1, $2, 'out', $3, $4, $5, $6)`,

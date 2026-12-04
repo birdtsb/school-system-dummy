@@ -28,6 +28,6 @@ export function workingDaysInMonth(start: string, end: string, month: string, cl
 }
 
 /** DUMMY RULE: one day of unpaid leave deducts one thirtieth of the monthly base, to the nearest baht. */
-export function unpaidDeduction(baseSalary: number, days: number): number {
-  return Math.round((baseSalary / 30) * days / 100) * 100;
+export function unpaidDeduction(baseSalary: number, days: number, divisor = 30): number {
+  return Math.round((baseSalary / divisor) * days / 100) * 100;
 }

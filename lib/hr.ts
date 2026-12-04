@@ -4,6 +4,7 @@ import { closedDates } from './calendar';
 import { log } from './collection';
 import { getDb, type Queryable } from './db';
 import { lastDayOfMonth, unpaidDeduction, workingDays, workingDaysInMonth } from './hr-rules';
+import { rulesFor } from './settings';
 
 export type Balance = { leave_type_id: number; name: string; paid: boolean; allowance: number; approved: number; pending: number };
 
@@ -103,9 +104,10 @@ export async function payrollInput(entityId: number, month: string): Promise<Pay
     `select r.staff_id, r.start_date, r.end_date from leave_request r join leave_type t on t.id = r.leave_type_id
       where r.entity_id = $1 and r.status = 'approved' and not t.paid`, [entityId])).rows;
   const closed = await closedDates(db, entityId, `${month}-01`, lastDayOfMonth(month));
+  const divisor = (await rulesFor(db, entityId)).unpaidLeaveDivisor;
   return staff.map((s) => {
     const days = unpaid.filter((u) => u.staff_id === s.id).reduce((n, u) => n + workingDaysInMonth(u.start_date, u.end_date, month, closed), 0);
-    const deduction = unpaidDeduction(s.base, days);
+    const deduction = unpaidDeduction(s.base, days, divisor);
     return { ...s, unpaid_days: days, deduction, total: s.base + s.club_pay - deduction };
   });
 }

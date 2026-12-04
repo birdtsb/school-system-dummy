@@ -10,7 +10,7 @@ import { applyFamilyCredit, log } from '@/lib/collection';
 import { currentEntity, demoToday } from '@/lib/context';
 import { getDb } from '@/lib/db';
 import {
-  decideApproval, endDiscount, markRefundPaid, matchCounterDeposit, recordCounterPayment, requestCreditNote, requestDiscount,
+  decideApproval, endDiscount, issueBillingNote, markRefundPaid, matchCounterDeposit, recordCounterPayment, requestCreditNote, requestDiscount,
   requestInstalmentPlan, requestRefund, setStaffChild, type Person,
 } from '@/lib/finance';
 
@@ -58,7 +58,7 @@ export async function applyCreditAction(formData: FormData) {
     return n;
   });
   refresh();
-  back(`/families/${familyId}`, used < 0 ? 'Choose one of this family\'s invoices.' : used === 0 ? 'There is no credit to use, or nothing left to pay on that invoice.' : null, 'Family credit used on the invoice');
+  back(`/families/${familyId}?tab=invoices`, used < 0 ? 'Choose one of this family\'s invoices.' : used === 0 ? 'There is no credit to use, or nothing left to pay on that invoice.' : null, 'Family credit used on the invoice');
 }
 
 export async function requestRefundAction(formData: FormData) {
@@ -67,7 +67,7 @@ export async function requestRefundAction(formData: FormData) {
   const familyId = Number(formData.get('familyId'));
   const problem = await requestRefund(entity.id, familyId, satang(formData.get('amount')), String(formData.get('method') ?? ''), String(formData.get('reason') ?? ''), person(user), await stamp());
   refresh();
-  back(`/families/${familyId}`, problem, SENT);
+  back(`/families/${familyId}?tab=credit`, problem, SENT);
 }
 
 export async function markRefundPaidAction(formData: FormData) {
@@ -76,7 +76,7 @@ export async function markRefundPaidAction(formData: FormData) {
   const familyId = Number(formData.get('familyId'));
   const problem = await markRefundPaid(entity.id, Number(formData.get('refundId')), await demoToday(), String(formData.get('bankRef') ?? ''), user.display_name);
   refresh();
-  back(`/families/${familyId}`, problem, 'Refund marked as paid');
+  back(`/families/${familyId}?tab=credit`, problem, 'Refund marked as paid');
 }
 
 export async function requestDiscountAction(formData: FormData) {
@@ -89,7 +89,7 @@ export async function requestDiscountAction(formData: FormData) {
     childId: Number(formData.get('childId')), kind: String(formData.get('kind') ?? ''), percent, amount, termId: Number(formData.get('termId')) || null,
   }, String(formData.get('reason') ?? ''), person(user), await stamp());
   refresh();
-  back(`/families/${familyId}`, problem, SENT);
+  back(`/families/${familyId}?tab=discounts`, problem, SENT);
 }
 
 export async function staffChildAction(formData: FormData) {
@@ -98,7 +98,7 @@ export async function staffChildAction(formData: FormData) {
   const entity = await currentEntity();
   await setStaffChild(entity.id, Number(formData.get('childId')), formData.get('value') === 'on');
   refresh();
-  back(`/families/${Number(formData.get('familyId'))}`, null, 'Staff-child rule updated. It applies from the next invoice');
+  back(`/families/${Number(formData.get('familyId'))}?tab=discounts`, null, 'Staff-child rule updated. It applies from the next invoice');
 }
 
 export async function endDiscountAction(formData: FormData) {
@@ -107,7 +107,7 @@ export async function endDiscountAction(formData: FormData) {
   const entity = await currentEntity();
   await endDiscount(entity.id, Number(formData.get('entitlementId')));
   refresh();
-  back(`/families/${Number(formData.get('familyId'))}`, null, 'Discount ended. Invoices already issued are not changed');
+  back(`/families/${Number(formData.get('familyId'))}?tab=discounts`, null, 'Discount ended. Invoices already issued are not changed');
 }
 
 export async function requestPlanAction(formData: FormData) {
@@ -125,6 +125,16 @@ export async function decideApprovalAction(formData: FormData) {
   const problem = await decideApproval(Number(formData.get('approvalId')), approve, String(formData.get('note') ?? ''), person(user), user.entity_id, await demoToday(), await stamp());
   refresh();
   back('/approvals', problem, approve ? 'Approved and carried out' : 'Rejected');
+}
+
+export async function billingNoteAction(formData: FormData) {
+  const user = await guard('billing');
+  const entity = await currentEntity();
+  const familyId = Number(formData.get('familyId'));
+  const r = await issueBillingNote(entity.id, familyId, formData.getAll('invoice').map(Number).filter(Boolean), user.display_name, await demoToday());
+  refresh();
+  if (r.id) redirect(`/print/billing-note/${r.id}`);
+  back(`/families/${familyId}?tab=invoices`, r.error);
 }
 
 export async function matchCounterDepositAction(formData: FormData) {

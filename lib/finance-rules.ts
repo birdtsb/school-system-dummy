@@ -16,12 +16,16 @@ export const FINANCE_CREDIT_NOTE_LIMIT = 5_000_00; // finance may approve a cred
 export const DIRECTOR_PURCHASE_LIMIT = 20_000_00; // a director may approve a purchase up to THB 20,000
 export const PETTY_CASH_NO_REQUEST_LIMIT = 1_000_00; // petty cash under this needs no purchase request
 
+/** The approval limits a school can change (see lib/settings.ts). */
+export type ApprovalLimits = { financeDiscountPct: number; financeCreditNoteLimit: number; directorPurchaseLimit: number };
+const DEFAULT_LIMITS: ApprovalLimits = { financeDiscountPct: FINANCE_DISCOUNT_PCT, financeCreditNoteLimit: FINANCE_CREDIT_NOTE_LIMIT, directorPurchaseLimit: DIRECTOR_PURCHASE_LIMIT };
+
 /** Who must approve. Anything that pays money out, or spreads a debt, goes to a director at least. */
-export function requiredRole(kind: ApprovalKind, facts: { percent?: number | null; amount?: number }): NeedsRole {
+export function requiredRole(kind: ApprovalKind, facts: { percent?: number | null; amount?: number }, limits: ApprovalLimits = DEFAULT_LIMITS): NeedsRole {
   switch (kind) {
-    case 'discount': return facts.percent && facts.percent <= FINANCE_DISCOUNT_PCT ? 'finance' : 'director';
-    case 'credit_note': return (facts.amount ?? 0) <= FINANCE_CREDIT_NOTE_LIMIT ? 'finance' : 'director';
-    case 'purchase_request': return (facts.amount ?? 0) <= DIRECTOR_PURCHASE_LIMIT ? 'director' : 'owner';
+    case 'discount': return facts.percent && facts.percent <= limits.financeDiscountPct ? 'finance' : 'director';
+    case 'credit_note': return (facts.amount ?? 0) <= limits.financeCreditNoteLimit ? 'finance' : 'director';
+    case 'purchase_request': return (facts.amount ?? 0) <= limits.directorPurchaseLimit ? 'director' : 'owner';
     default: return 'director';
   }
 }

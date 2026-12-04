@@ -6,6 +6,7 @@ import { logoutAction } from './auth-actions';
 import { appsFor, can, ROLE_LABEL } from '@/lib/apps';
 import { currentUser } from '@/lib/auth';
 import { currentEntity, currentYear, demoToday, entities, years } from '@/lib/context';
+import { SideNav, type NavGroup } from '@/components/SideNav';
 
 export const metadata = { title: 'School system (dummy)' };
 export const dynamic = 'force-dynamic';
@@ -15,6 +16,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   const [all, entity, today] = await Promise.all([entities(), currentEntity(), demoToday()]);
   const [allYears, year] = await Promise.all([years(), currentYear()]);
   const apps = user ? appsFor(user.role) : [];
+  const groups: NavGroup[] = [...new Set(apps.map((a) => a.group))].map((g) => ({ name: g, apps: apps.filter((a) => a.group === g).map((a) => ({ href: a.href, name: a.name })) }));
 
   return (
     <html lang="en">
@@ -52,13 +54,10 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
             )}
           </div>
         </header>
-        {user && (
-          <nav className="appbar">
-            <Link href="/">Apps</Link>
-            {apps.map((a) => <Link key={a.key} href={a.href}>{a.name}</Link>)}
-          </nav>
-        )}
-        <main>{children}</main>
+        <div className={user ? 'shell' : ''}>
+          {user && <SideNav groups={groups} />}
+          <main>{children}</main>
+        </div>
       </body>
     </html>
   );

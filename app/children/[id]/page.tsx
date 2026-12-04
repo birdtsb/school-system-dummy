@@ -7,13 +7,17 @@ import { currentYear, demoToday, entities } from '@/lib/context';
 import { one, q } from '@/lib/db';
 import { fmt } from '@/lib/money';
 import { LETTER_KINDS } from '@/lib/students';
+import { addHealthLogAction, saveHealthProfileAction } from '../../wellbeing-actions';
+import { pickTab, Tabs } from '@/components/Tabs';
+import { getDb } from '@/lib/db';
+import { canSeeChildHealth, INCIDENT_CATEGORY, LOG_KIND, SEVERITY } from '@/lib/wellbeing';
 
 export const dynamic = 'force-dynamic';
 
 type Child = {
   id: number; entity_id: number; family_id: number; code: string; name: string; nickname: string | null; dob: string; gender: string | null;
   nationality: string | null; id_number: string | null; blood_type: string | null; previous_school: string | null; subsidy_eligible: boolean;
-  sibling_rank: number; medical_notes: string | null; exit_date: string | null; exit_reason: string | null; exit_destination: string | null;
+  sibling_rank: number; medical_notes: string | null; external: boolean; exit_date: string | null; exit_reason: string | null; exit_destination: string | null;
   family: string; address: string | null; class_id: number | null; class_name: string | null; level_id: number | null; joined_date: string | null; entry: string | null;
 };
 type History = { year: string; class: string; level: string; start_date: string; end_date: string | null; status: string; reason: string | null };
@@ -23,10 +27,10 @@ type Event = { date: string; what: string; detail?: string };
 
 const STATUS: Record<string, string> = { active: 'current', moved: 'moved out', completed: 'completed', withdrawn: 'left' };
 
-export default async function ChildPortfolio({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ err?: string; msg?: string }> }) {
+export default async function ChildPortfolio({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ err?: string; msg?: string; tab?: string }> }) {
   const user = await guard('home');
   const { id } = await params;
-  const { err, msg } = await searchParams;
+  const { err, msg, tab: tabParam } = await searchParams;
   if (!(await canSeeChild(user, Number(id)))) notFound();
   const year = await currentYear();
   const today = await demoToday();
@@ -45,6 +49,17 @@ export default async function ChildPortfolio({ params, searchParams }: { params:
   const canEdit = ['owner', 'director', 'admin'].includes(user.role);
   const showMoney = user.role !== 'teacher';
   const showMedical = user.role !== 'finance';
+  const showHealth = await canSeeChildHealth(await getDb(), user, child.id);
+  const tabKeys = ['profile', 'journey', 'programmes', ...(showMoney ? ['billing'] : []), ...(showHealth ? ['health'] : [])] as string[];
+  const tab = pickTab(tabParam, tabKeys);
+  const profile = showHealth ? await one<{ allergies: string | null; conditions: string | null; medications: string | null; dietary: string | null; doctor: string | null; hospital: string | null; insurance: string | null; vaccinations: string | null; notes: string | null; updated_by: string | null; updated_on: string | null }>(
+    'select * from health_profile where child_id = $1', [child.id]) : null;
+  const healthLog = showHealth && tab === 'health' ? await q<{ id: number; log_date: string; kind: string; detail: string; height_cm: number | null; weight_kg: number | null; temperature: number | null; action: string | null; recorded_by: string }>(
+    'select id, log_date, kind, detail, height_cm::float as height_cm, weight_kg::float as weight_kg, temperature::float as temperature, action, recorded_by from health_log where child_id = $1 order by log_date desc, id desc', [child.id]) : [];
+  const incidents = showHealth ? await q<{ id: number; number: string; occurred_on: string; category: string; severity: string; status: string; parent_informed: boolean }>(
+    'select id, number, occurred_on, category, severity, status, parent_informed from incident where child_id = $1 order by occurred_on desc, id desc', [child.id]) : [];
+  const alert = showHealth ? [profile?.allergies && `Allergy: ${profile.allergies}`, profile?.conditions && `Condition: ${profile.conditions}`, profile?.medications && `Medication: ${profile.medications}`].filter(Boolean).join(' · ') : '';
+  const officeHealth = showHealth && user.role !== 'teacher';
 
   const parents = await q<{ name: string; relationship: string; phone: string; email: string | null; occupation: string | null; nationality: string | null }>(
     'select name, relationship, phone, email, occupation, nationality from guardian where family_id = $1 order by id', [child.family_id]);
@@ -122,12 +137,13 @@ export default async function ChildPortfolio({ params, searchParams }: { params:
           <p className="sub" style={{ margin: 0 }}>
             {entity.name_en} ·{' '}
             {child.exit_date ? <span className="pill bad">left on {child.exit_date}</span>
-              : child.class_name ? <>{child.class_name} in {year.name}</> : <>not enrolled in {year.name}</>}
+              : child.class_name ? <>{child.class_name} in {year.name}</> : child.external ? <span className="pill warn">programmes only, not a student</span> : <>not enrolled in {year.name}</>}
           </p>
         </div>
       </div>
       {err && <div className="err" style={{ marginTop: 14 }}>{err}</div>}
       {msg && <div className="msg" style={{ marginTop: 14 }}>{msg}</div>}
+      {alert && <div className="alert-strip" style={{ marginTop: 14 }}>{alert}</div>}
 
       <div className="cards" style={{ marginTop: 18 }}>
         <div className="card"><div className="k">At the school since</div><div className="v" style={{ fontSize: 18 }}>{child.entry ?? 'not started'}</div><div className="n">{history.length} class placements</div></div>
@@ -140,6 +156,14 @@ export default async function ChildPortfolio({ params, searchParams }: { params:
         <div className="card"><div className="k">Letters issued</div><div className="v">{letters.length}</div><div className="n">certified by the school</div></div>
       </div>
 
+      <Tabs base={`/children/${child.id}`} current={tab} tabs={[
+        { key: 'profile', label: 'Child and family' }, { key: 'journey', label: 'Journey, classes and letters' },
+        { key: 'programmes', label: 'Programmes', count: clubs.filter((c) => c.status === 'enrolled').length || null },
+        ...(showMoney ? [{ key: 'billing', label: 'Billing' }] : []),
+        ...(showHealth ? [{ key: 'health', label: 'Health and incidents', count: incidents.filter((i) => i.status === 'open').length || null }] : []),
+      ]} />
+
+      {tab === 'profile' && (
       <div className="grid2">
         <div className="panel">
           <h2>Child</h2>
@@ -173,7 +197,10 @@ export default async function ChildPortfolio({ params, searchParams }: { params:
         </div>
       </div>
 
-      <div className="panel" style={{ marginTop: 20 }}>
+      )}
+
+      {tab === 'journey' && (<>
+      <div className="panel">
         <h2>Journey, from entry to exit</h2>
         <ol className="journey">
           {events.map((e, i) => (
@@ -199,11 +226,14 @@ export default async function ChildPortfolio({ params, searchParams }: { params:
         </table>
       </div>
 
+      </>)}
+
+      {tab === 'programmes' && (
       <div className="panel scroll">
-        <h2>Clubs</h2>
-        {clubs.length === 0 ? <p className="muted">No clubs.</p> : (
+        <h2>Clubs and programmes</h2>
+        {clubs.length === 0 ? <p className="muted">None.</p> : (
           <table>
-            <thead><tr><th>Club</th><th>Term</th><th>Slot</th><th>From</th><th>To</th><th>Status</th></tr></thead>
+            <thead><tr><th>Programme</th><th>Term</th><th>Slot</th><th>From</th><th>To</th><th>Status</th></tr></thead>
             <tbody>
               {clubs.map((c, i) => (
                 <tr key={i}>
@@ -218,9 +248,14 @@ export default async function ChildPortfolio({ params, searchParams }: { params:
         )}
       </div>
 
-      {showMoney && (
+      )}
+
+      {tab === 'billing' && showMoney && (
         <div className="panel scroll">
-          <h2>Invoices</h2>
+          <div className="row" style={{ justifyContent: 'space-between' }}>
+            <h2 style={{ margin: 0 }}>Invoices</h2>
+            {['owner', 'director', 'finance'].includes(user.role) && <span className="small"><Link href={`/billing/child/${child.id}`}>This child&apos;s bill set-up</Link> · <Link href={`/families/${child.family_id}`}>Family account</Link></span>}
+          </div>
           {invoices.length === 0 ? <p className="muted">None issued yet.</p> : (
             <table>
               <thead><tr><th>Invoice</th><th>For</th><th>Term</th><th className="num">Total</th><th className="num">Paid</th><th>Status</th></tr></thead>
@@ -228,7 +263,7 @@ export default async function ChildPortfolio({ params, searchParams }: { params:
                 {invoices.map((i) => (
                   <tr key={i.id}>
                     <td><Link href={`/invoices/${i.id}`}>{i.number}</Link></td>
-                    <td>{i.kind === 'term' ? 'Tuition and fees' : i.kind === 'club' ? 'Clubs' : 'Shop'}</td><td>{i.term}</td>
+                    <td>{i.kind === 'term' ? 'Tuition and fees' : i.kind === 'club' ? 'Programmes' : 'Shop'}</td><td>{i.term}</td>
                     <td className="num">{fmt(i.total)}</td><td className="num">{fmt(i.paid)}</td>
                     <td>{i.status === 'paid' ? <span className="pill good">paid</span> : <span className="pill info">{i.status === 'part_paid' ? 'part paid' : 'issued'}</span>}</td>
                   </tr>
@@ -239,6 +274,7 @@ export default async function ChildPortfolio({ params, searchParams }: { params:
         </div>
       )}
 
+      {tab === 'journey' && (<>
       <div className="panel scroll">
         <h2>Letters from the school</h2>
         {letters.length === 0 ? <p className="muted">None issued.</p> : (
@@ -315,6 +351,93 @@ export default async function ChildPortfolio({ params, searchParams }: { params:
             <p className="muted small" style={{ marginBottom: 0 }}>Closes the class place and any club places. The record and its history are kept. No refund is calculated.</p>
           </div>
         </div>
+      )}
+      </>)}
+
+      {tab === 'health' && showHealth && (
+        <>
+          <div className="pair">
+            <form action={saveHealthProfileAction} className="form">
+              <input type="hidden" name="childId" value={child.id} />
+              <fieldset>
+                <legend>What staff must know</legend>
+                <div className="fields">
+                  <label>Allergies<input type="text" name="allergies" defaultValue={profile?.allergies ?? ''} disabled={!officeHealth} placeholder="none known" /></label>
+                  <label>Medical conditions<input type="text" name="conditions" defaultValue={profile?.conditions ?? ''} disabled={!officeHealth} /></label>
+                  <label>Regular medication<input type="text" name="medications" defaultValue={profile?.medications ?? ''} disabled={!officeHealth} /></label>
+                  <label>Diet<input type="text" name="dietary" defaultValue={profile?.dietary ?? ''} disabled={!officeHealth} placeholder="e.g. no pork, vegetarian" /></label>
+                </div>
+                {child.medical_notes && <p className="hint" style={{ margin: '10px 0 0' }}>Given at registration: {child.medical_notes}</p>}
+              </fieldset>
+              <fieldset>
+                <legend>Care and cover</legend>
+                <div className="fields">
+                  <label>Family doctor<input type="text" name="doctor" defaultValue={profile?.doctor ?? ''} disabled={!officeHealth} /></label>
+                  <label>Preferred hospital<input type="text" name="hospital" defaultValue={profile?.hospital ?? ''} disabled={!officeHealth} /></label>
+                  <label>Insurance<input type="text" name="insurance" defaultValue={profile?.insurance ?? ''} disabled={!officeHealth} placeholder="insurer and policy number" /></label>
+                  <label>Vaccinations<input type="text" name="vaccinations" defaultValue={profile?.vaccinations ?? ''} disabled={!officeHealth} placeholder="e.g. up to date, book seen May 2027" /></label>
+                </div>
+                <label style={{ marginTop: 12 }}>Other notes<textarea name="notes" defaultValue={profile?.notes ?? ''} disabled={!officeHealth} /></label>
+              </fieldset>
+              {officeHealth
+                ? <div><button className="btn">Save health record</button>{profile?.updated_by && <span className="muted small"> Last saved by {profile.updated_by} on {profile.updated_on}.</span>}</div>
+                : <p className="muted small" style={{ margin: 0 }}>The school office keeps this part. You can add to the log beside it.</p>}
+            </form>
+
+            <div className="panel">
+              <h2>Add to the health log</h2>
+              <form action={addHealthLogAction} className="form">
+                <input type="hidden" name="childId" value={child.id} />
+                <div className="fields">
+                  <label>What<select name="kind">{Object.entries(LOG_KIND).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+                  <label>Date<input type="date" name="date" defaultValue={today} /></label>
+                  <label>Height (cm)<input type="text" name="height" inputMode="decimal" /></label>
+                  <label>Weight (kg)<input type="text" name="weight" inputMode="decimal" /></label>
+                  <label>Temperature (°C)<input type="text" name="temperature" inputMode="decimal" /></label>
+                </div>
+                <label>What happened or was found<input type="text" name="detail" placeholder="e.g. fever after lunch, sent home" /></label>
+                <label>What was done<input type="text" name="action" placeholder="e.g. mother collected at 13:10" /></label>
+                <div><button className="btn ghost">Add</button> <span className="muted small">For an accident or a concern, <Link href="/wellbeing?tab=report">report an incident</Link> instead.</span></div>
+              </form>
+            </div>
+          </div>
+
+          <div className="panel scroll" style={{ marginTop: 20 }}>
+            <h2>Health log</h2>
+            {healthLog.length === 0 ? <p className="muted">Nothing recorded yet.</p> : (
+              <table>
+                <thead><tr><th>Date</th><th>What</th><th>Detail</th><th className="num">Height</th><th className="num">Weight</th><th className="num">Temp</th><th>By</th></tr></thead>
+                <tbody>
+                  {healthLog.map((h) => (
+                    <tr key={h.id}>
+                      <td>{h.log_date}</td><td>{LOG_KIND[h.kind]}</td><td>{h.detail}{h.action && <div className="muted small">{h.action}</div>}</td>
+                      <td className="num">{h.height_cm ? `${h.height_cm} cm` : ''}</td><td className="num">{h.weight_kg ? `${h.weight_kg} kg` : ''}</td><td className="num">{h.temperature ? `${h.temperature}°` : ''}</td>
+                      <td className="muted">{h.recorded_by}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          <div className="panel scroll">
+            <h2>Incidents</h2>
+            {incidents.length === 0 ? <p className="muted">None recorded.</p> : (
+              <table>
+                <thead><tr><th>Report</th><th>Date</th><th>What</th><th>How serious</th><th>Parent told</th><th>Status</th></tr></thead>
+                <tbody>
+                  {incidents.map((i) => (
+                    <tr key={i.id}>
+                      <td><Link href={`/wellbeing/incidents/${i.id}`}>{i.number}</Link></td><td>{i.occurred_on}</td><td>{INCIDENT_CATEGORY[i.category]}</td>
+                      <td><span className={`pill sev-${i.severity}`}>{SEVERITY[i.severity]}</span></td>
+                      <td>{i.parent_informed ? 'yes' : <span className="pill bad">not yet</span>}</td><td>{i.status}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </>
       )}
     </>
   );

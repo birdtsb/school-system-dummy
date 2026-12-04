@@ -1,9 +1,10 @@
 import Link from 'next/link';
 import { createPrAction, markPurchasedAction, pettyCashAction } from '../ops-actions';
+import { pickTab, Tabs } from '@/components/Tabs';
 import { guard } from '@/lib/auth';
 import { currentEntity, demoToday } from '@/lib/context';
 import { getDb, q } from '@/lib/db';
-import { DIRECTOR_PURCHASE_LIMIT, PETTY_CASH_NO_REQUEST_LIMIT } from '@/lib/finance-rules';
+import { rulesFor } from '@/lib/settings';
 import { fmt } from '@/lib/money';
 import { CATEGORIES, pettyCashBalance } from '@/lib/purchasing';
 
@@ -17,18 +18,20 @@ type Txn = { id: number; txn_date: string; kind: string; amount: number; categor
 
 const STATUS: Record<string, [string, string]> = { pending: ['warn', 'waiting for approval'], approved: ['info', 'approved, to buy'], rejected: ['bad', 'rejected'], purchased: ['good', 'bought'] };
 
-export default async function Purchasing({ searchParams }: { searchParams: Promise<{ msg?: string; err?: string }> }) {
+export default async function Purchasing({ searchParams }: { searchParams: Promise<{ tab?: string; msg?: string; err?: string }> }) {
   const user = await guard('purchasing');
-  const { msg, err } = await searchParams;
+  const { msg, err, tab: tabParam } = await searchParams;
   const entity = await currentEntity();
   const today = await demoToday();
   const money = ['owner', 'director', 'finance'].includes(user.role);
+  const tab = money ? pickTab(tabParam, ['requests', 'new', 'cash'] as const) : pickTab(tabParam, ['requests', 'new'] as const);
 
   // Office roles see every request in the school; everyone else sees their own.
   const requests = await q<Pr>(
     `select p.*, a.needs_role, a.decided_by, a.decision_note from purchase_request p left join approval_request a on a.id = p.approval_id
       where p.entity_id = $1 and ($2::boolean or p.requested_by_id = $3) order by p.id desc`, [entity.id, money || user.role === 'admin', user.id]);
   const cash = await pettyCashBalance(await getDb(), entity.id);
+  const rules = await rulesFor(await getDb(), entity.id);
   const txns = money ? await q<Txn>('select * from petty_cash_txn where entity_id = $1 order by id desc limit 20', [entity.id]) : [];
   const spend = money ? await q<{ category: string; total: number; n: number }>(
     `select category, sum(amount)::bigint as total, count(*) as n from (
@@ -45,23 +48,35 @@ export default async function Purchasing({ searchParams }: { searchParams: Promi
       {msg && <div className="msg">{msg}</div>}
       {err && <div className="err">{err}</div>}
 
-      <div className="panel">
-        <h2>Ask to buy something</h2>
-        <form action={createPrAction} className="form">
-          <div className="fields">
-            <label>Category<select name="category">{CATEGORIES.map((c) => <option key={c}>{c}</option>)}</select></label>
-            <label>Expected cost (THB)<input type="text" name="amount" required /></label>
-            <label>Needed by<input type="date" name="neededBy" /></label>
-            <label>Supplier, if known<input type="text" name="supplier" /></label>
-          </div>
-          <label>What is to be bought, and why<input type="text" name="description" required /></label>
+      <Tabs base="/purchasing" current={tab} tabs={[
+        { key: 'requests', label: money || user.role === 'admin' ? 'Requests' : 'My requests', count: requests.filter((r) => r.status === 'approved').length || null },
+        { key: 'new', label: 'Ask to buy something' },
+        ...(money ? [{ key: 'cash', label: 'Petty cash' }] : []),
+      ]} />
+
+      {tab === 'new' && (
+        <form action={createPrAction} className="form wide">
+          <fieldset>
+            <legend>1. What is needed</legend>
+            <div className="fields">
+              <label>Category<select name="category">{CATEGORIES.map((c) => <option key={c}>{c}</option>)}</select></label>
+              <label>Needed by<input type="date" name="neededBy" /></label>
+            </div>
+            <label style={{ marginTop: 12 }}>What is to be bought, and why<input type="text" name="description" required /></label>
+          </fieldset>
+          <fieldset>
+            <legend>2. Cost and supplier</legend>
+            <div className="fields">
+              <label>Expected cost (THB)<input type="text" name="amount" required /></label>
+              <label>Supplier, if known<input type="text" name="supplier" /></label>
+            </div>
+            <p className="hint" style={{ margin: '8px 0 0' }}>A director approves up to THB {fmt(rules.directorPurchaseLimit)}; above that it goes to the owner. Nobody approves their own request.</p>
+          </fieldset>
           <div><button className="btn">Send for approval</button></div>
         </form>
-        <p className="muted small" style={{ marginBottom: 0 }}>
-          A director approves up to THB {fmt(DIRECTOR_PURCHASE_LIMIT)}; above that it goes to the owner. Nobody approves their own request.
-        </p>
-      </div>
+      )}
 
+      {tab === 'requests' && (
       <div className="panel scroll">
         <h2>{money || user.role === 'admin' ? 'All requests' : 'My requests'}</h2>
         {requests.length === 0 ? <p className="muted">None yet.</p> : (
@@ -97,10 +112,11 @@ export default async function Purchasing({ searchParams }: { searchParams: Promi
             </tbody>
           </table>
         )}
-        {money && <p className="muted small" style={{ marginBottom: 0 }}>Requests are decided under <Link href="/approvals">Approvals</Link>.</p>}
+        {money && <p className="muted small" style={{ marginBottom: 0 }}>Requests are decided under <Link href="/approvals">Approvals</Link>. Goods that go into shop stock are received under <Link href="/stock?tab=receive">Shop and stock</Link>.</p>}
       </div>
+      )}
 
-      {money && (
+      {money && tab === 'cash' && (
         <>
           <div className="grid2">
             <div className="panel">
@@ -134,7 +150,7 @@ export default async function Purchasing({ searchParams }: { searchParams: Promi
                   </form>
                 </>
               )}
-              <p className="muted small" style={{ marginBottom: 0 }}>Up to THB {fmt(PETTY_CASH_NO_REQUEST_LIMIT)} can be paid straight from petty cash. Anything larger needs a purchase request first.</p>
+              <p className="muted small" style={{ marginBottom: 0 }}>Up to THB {fmt(rules.pettyCashLimit)} can be paid straight from petty cash. Anything larger needs a purchase request first.</p>
             </div>
             <div className="panel scroll">
               <h2>Spending in {today.slice(0, 7)}</h2>

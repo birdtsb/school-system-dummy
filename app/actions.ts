@@ -176,7 +176,7 @@ export async function moveChildAction(formData: FormData) {
   const childId = Number(formData.get('childId'));
   const problem = await moveChild(await childEntityId(user, childId), childId, Number(formData.get('classId')), String(formData.get('moveDate') ?? ''), String(formData.get('reason') ?? ''));
   refresh();
-  redirect(`/children/${childId}?${problem ? `err=${encodeURIComponent(problem)}` : `msg=${encodeURIComponent('Moved. The old class is kept in the history below')}`}`);
+  redirect(`/children/${childId}?tab=journey&${problem ? `err=${encodeURIComponent(problem)}` : `msg=${encodeURIComponent('Moved. The old class is kept in the history below')}`}`);
 }
 
 export async function issueLetterAction(formData: FormData) {
@@ -188,7 +188,7 @@ export async function issueLetterAction(formData: FormData) {
     { kind: text('kind'), addressedTo: text('addressedTo'), purpose: text('purpose'), signatoryName: text('signatoryName'), signatoryTitle: text('signatoryTitle') },
     await demoToday(), user.display_name);
   refresh();
-  redirect(r.id ? `/letters/${r.id}` : `/children/${childId}?err=${encodeURIComponent(r.error ?? 'Could not issue the letter')}`);
+  redirect(r.id ? `/letters/${r.id}` : `/children/${childId}?tab=journey&err=${encodeURIComponent(r.error ?? 'Could not issue the letter')}`);
 }
 
 export async function recordExitAction(formData: FormData) {
@@ -197,7 +197,7 @@ export async function recordExitAction(formData: FormData) {
   const childId = Number(formData.get('childId'));
   const problem = await recordExit(await childEntityId(user, childId), childId, String(formData.get('exitDate') ?? ''), String(formData.get('reason') ?? ''), String(formData.get('destination') ?? ''));
   refresh();
-  redirect(`/children/${childId}?${problem ? `err=${encodeURIComponent(problem)}` : `msg=${encodeURIComponent('Exit recorded. The full record is kept')}`}`);
+  redirect(`/children/${childId}?tab=journey&${problem ? `err=${encodeURIComponent(problem)}` : `msg=${encodeURIComponent('Exit recorded. The full record is kept')}`}`);
 }
 
 export async function setUpNextYearAction() {
@@ -294,10 +294,10 @@ export async function createSlotAction(formData: FormData) {
   const problem = await createSlot(entity.id, {
     clubId: Number(formData.get('clubId')), termId, weekday: Number(formData.get('weekday')), startTime: text('startTime'), endTime: text('endTime'),
     room: text('room'), instructorId: Number(formData.get('instructorId')), capacity: Number(formData.get('capacity')),
-    feePerTerm: Math.round(Number(formData.get('fee')) * 100),
+    feePerTerm: Math.round(Number(formData.get('fee')) * 100), startDate: text('slotStart') || null, endDate: text('slotEnd') || null,
   });
   refresh();
-  back(`/clubs?term=${termId}`, problem, 'Time slot added with its sessions');
+  back(text('returnTo') || `/clubs?term=${termId}`, problem, 'Day added with its sessions');
 }
 
 export async function clubEnrolAction(formData: FormData) {
@@ -368,7 +368,7 @@ export async function issueClubInvoicesAction(formData: FormData) {
   const termId = Number(formData.get('termId'));
   const n = await issueClubInvoices(entity.id, termId, await demoToday());
   refresh();
-  back(`/clubs?term=${termId}`, null, `${n} club invoices issued`);
+  back(`/clubs?term=${termId}`, null, `${n} programme invoices issued`);
 }
 
 export async function simulateAttendanceAction(formData: FormData) {

@@ -41,20 +41,20 @@ export async function seed(db: PGlite): Promise<void> {
       ('MEALS',     'Meals and snacks',   'per_term', true,  'other'),
       ('MATERIALS', 'Learning materials', 'per_term', false, 'other'),
       ('ADMISSION', 'Admission fee',      'one_off',  false, 'other'),
-      ('AFTERCARE', 'After-school care',  'optional', true,  'other'),
+      ('BUS',       'School bus',         'optional', true,  'other'),
       ('SWIM',      'Swimming programme', 'optional', false, 'other');
     insert into document_sequence (entity_id, doc_type) values (1, 'invoice'), (1, 'receipt'), (2, 'invoice'), (2, 'receipt');
   `);
 
   // Prices per entity and level (dummy amounts, THB per term).
   const tuition: Record<number, number[]> = { 1: [42000, 45000, 45000, 46000], 2: [36000, 39000, 39000, 40000] };
-  const flat: Record<string, number[]> = { MEALS: [9000, 7500], MATERIALS: [3500, 3000], ADMISSION: [15000, 12000], AFTERCARE: [8000, 6500], SWIM: [4500, 4000] };
+  const flat: Record<string, number[]> = { MEALS: [9000, 7500], MATERIALS: [3500, 3000], ADMISSION: [15000, 12000], BUS: [8000, 6500], SWIM: [4500, 4000] };
   for (const entityId of [1, 2]) {
     for (let levelId = 1; levelId <= 4; levelId++) {
       await db.query('insert into price_list (entity_id, year_id, level_id, fee_item_id, amount) values ($1, 1, $2, 1, $3)',
         [entityId, levelId, baht(tuition[entityId][levelId - 1])]);
       let itemId = 2;
-      for (const code of ['MEALS', 'MATERIALS', 'ADMISSION', 'AFTERCARE', 'SWIM']) {
+      for (const code of ['MEALS', 'MATERIALS', 'ADMISSION', 'BUS', 'SWIM']) {
         await db.query('insert into price_list (entity_id, year_id, level_id, fee_item_id, amount) values ($1, 1, $2, $3, $4)',
           [entityId, levelId, itemId++, baht(flat[code][entityId - 1])]);
       }
@@ -259,6 +259,9 @@ export async function seed(db: PGlite): Promise<void> {
     }
   }
 
+  // The levels each club accepts, as a list (migration 008 fills this for databases that already had clubs).
+  await db.exec('update club c set level_ids = array(select l.id from level l where l.sort between c.min_level and c.max_level order by l.sort) where level_ids is null');
+
   // ---------------------------------------------------------------- staff and HR
   // name, position, kind, monthly salary (THB). Teachers are listed in class order.
   const staffPlan: Record<number, [string, string, string, number][]> = {
@@ -453,4 +456,131 @@ export async function seed(db: PGlite): Promise<void> {
   await pr('A-PR-27-0002', 'admin.a', 'Khun Mai', 'Maintenance', 'Replace the soft flooring in the playground', 'PlaySafe Co.', 26000, 'owner', 'pending');
   await pr('A-PR-27-0003', 'admin.a', 'Khun Mai', 'Maintenance', 'Hallway light fittings', 'Bright Electric', 6800, 'director', 'approved');
   await db.query("insert into document_sequence (entity_id, doc_type, next_no) values (1, 'purchase_request', 4)");
+
+  // --------------------------------------------- school details printed on documents
+  await db.exec(`
+    update entity set address = '99/1 Example Road, Example District, Bangkok 10110', phone = '02-000-0001', email = 'office.a@example.com', licence_no = 'กท 00/0001' where id = 1;
+    update entity set address = '25 Sample Lane, Sample District, Nonthaburi 11000', phone = '02-000-0002', email = 'office.b@example.com', licence_no = 'นบ 00/0002' where id = 2;
+  `);
+
+  // -------------------------------------------------- extra charges by level and class
+  await db.query(
+    `insert into fee_charge (entity_id, term_id, scope, level_id, class_id, description, amount, created_by, created_on) values
+       (1, $1, 'level', (select id from level where code = 'N'), null, 'Nap set (mat and blanket)', 60000, 'Khun Fon', '2027-04-01'),
+       (1, $1, 'class', null, (select id from class where entity_id = 1 and year_id = 1 and name = 'K3/1'), 'Graduation gown and photograph', 120000, 'Khun Fon', '2027-04-01')`, [term1.id]);
+
+  // ------------------------------ programmes beyond clubs: after-school care, holiday daycare, a camp
+  const weekdaysIn = (from: string, to: string, weekday: number) => {
+    const out: string[] = [];
+    const d = new Date(from + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() + ((weekday - d.getUTCDay() + 7) % 7));
+    while (d.toISOString().slice(0, 10) <= to) { out.push(d.toISOString().slice(0, 10)); d.setUTCDate(d.getUTCDate() + 7); }
+    return out;
+  };
+  const carer = (await db.query<{ id: number }>(
+    "insert into instructor (entity_id, name, kind, phone, rate_per_session, staff_id) values (1, 'Kru Gift', 'staff', '0810000000', 30000, $1) returning id", [staffId['Kru Gift']])).rows[0].id;
+  const artist = (await db.query<{ id: number }>("select id from instructor where entity_id = 1 and name = 'Ms Hana'")).rows[0].id;
+  // name, kind, fee basis, slot fee, day rate, programme fee, open to non-students, own dates, start, end, room, instructor, capacity
+  const programmes: [string, string, string, number, number | null, number | null, boolean, string | null, string | null, string, string, string, number, number][] = [
+    ['After-school care', 'after_school', 'slot_term', 3000, 250, null, false, null, null, '15:30', '17:30', 'Care room', carer, 20],
+    ['October holiday daycare', 'holiday_care', 'day', 0, 450, null, true, '2027-10-11', '2027-10-29', '08:00', '16:00', 'Hall', carer, 25],
+    ['October art camp', 'camp', 'programme', 0, null, 4500, true, '2027-10-18', '2027-10-22', '09:00', '12:00', 'Art room', artist, 12],
+  ];
+  const slotIds: Record<string, number[]> = {};
+  for (const [name, kind, basis, slotFee, dayRate, progFee, external, from, to, start, end, room, inst, capacity] of programmes) {
+    const clubId = (await db.query<{ id: number }>(
+      `insert into club (entity_id, name, min_level, max_level, kind, level_ids, open_to_external, fee_basis, day_rate, programme_fee, start_date, end_date)
+       values (1, $1, 1, 4, $2, array(select id from level order by sort), $3, $4, $5, $6, $7, $8) returning id`,
+      [name, kind, external, basis, dayRate === null ? null : baht(dayRate), progFee === null ? null : baht(progFee), from, to])).rows[0].id;
+    slotIds[name] = [];
+    for (let weekday = 1; weekday <= 5; weekday++) {
+      const slotId = (await db.query<{ id: number }>(
+        `insert into club_slot (entity_id, club_id, term_id, weekday, start_time, end_time, room, instructor_id, capacity, fee_per_term, start_date, end_date)
+         values (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
+        [clubId, term1.id, weekday, start, end, room, inst, capacity, baht(slotFee), from, to])).rows[0].id;
+      slotIds[name].push(slotId);
+      for (const date of weekdaysIn(from ?? term1.start_date, to ?? term1.end_date, weekday)) {
+        await db.query('insert into club_session (entity_id, slot_id, session_date, instructor_id) values (1, $1, $2, $3)', [slotId, date, inst]);
+      }
+    }
+  }
+  await db.exec(`
+    update club_session cs set status = 'cancelled', note = 'School closed: ' || e.title
+      from calendar_event e
+     where e.entity_id = cs.entity_id and e.closes_school and e.audience = 'school' and cs.session_date between e.start_date and e.end_date and cs.status = 'scheduled';
+  `);
+  // Six children are in after-school care every day; two more on three days.
+  const careKids = (await db.query<{ id: number }>(
+    `select c.id from child c join child_year cy on cy.child_id = c.id and cy.year_id = 1 where c.entity_id = 1 order by c.id desc limit 8`)).rows;
+  for (let i = 0; i < careKids.length; i++) {
+    for (const [d, slotId] of slotIds['After-school care'].entries()) {
+      if (i >= 6 && d % 2 === 1) continue;
+      await db.query(
+        `insert into club_enrolment (entity_id, child_id, slot_id, status, start_date, billed_from, created_at) values (1, $1, $2, 'enrolled', $3, $3, '2027-04-02 09:00:00')`,
+        [careKids[i].id, slotId, term1.start_date]);
+    }
+  }
+  // A child who is not a student, booked into holiday daycare for one week.
+  const visitorFamily = (await db.query<{ id: number }>(
+    `insert into family (entity_id, code, name, address) select 1, 'F-A-' || lpad((max(substring(code from '[0-9]+$')::int) + 1)::text, 3, '0'), 'Visitor family', '12 Guest Road, Bangkok 10120'
+       from family where entity_id = 1 returning id`)).rows[0].id;
+  await db.query("insert into guardian (entity_id, family_id, name, phone, relationship) values (1, $1, 'Nida Visitor', '0890000001', 'Mother')", [visitorFamily]);
+  const visitor = (await db.query<{ id: number }>(
+    `insert into child (entity_id, family_id, code, name, nickname, dob, subsidy_eligible, is_new, sibling_rank, external, gender, nationality)
+     select 1, $1, (max(code::int) + 1)::text, 'Leo Visitor', 'Nong Leo', '2022-09-02', false, false, 1, true, 'Male', 'Thai' from child where entity_id = 1 returning id`, [visitorFamily])).rows[0].id;
+  for (const slotId of slotIds['October holiday daycare']) {
+    await db.query(
+      `insert into club_enrolment (entity_id, child_id, slot_id, status, start_date, end_date, billed_from, created_at) values (1, $1, $2, 'enrolled', '2027-10-11', '2027-10-15', '2027-10-11', '2027-04-03 10:00:00')`,
+      [visitor, slotId]);
+  }
+
+  // ------------------------------------------------------------- goods received
+  await db.exec('update stock_item set cost = round(price * 0.55 / 100) * 100');
+  const grn = (await db.query<{ id: number }>(
+    `insert into goods_receipt (entity_id, number, received_on, supplier, delivery_ref, note, received_by, created_at)
+     values (1, 'A-GRN-27-0001', '2027-03-22', 'Uniform House Co., Ltd.', 'DN-88213', 'Term 1 uniform order, first delivery', 'Khun Mai', '2027-03-22 10:30:00') returning id`)).rows[0].id;
+  for (const [sku, qty] of [['UNI-POLO-M', 30], ['UNI-POLO-L', 20], ['UNI-PE-M', 24]] as [string, number][]) {
+    const item = (await db.query<{ id: number; cost: number }>('select id, cost from stock_item where entity_id = 1 and sku = $1', [sku])).rows[0];
+    await db.query('insert into goods_receipt_line (goods_receipt_id, item_id, qty, unit_cost) values ($1, $2, $3, $4)', [grn, item.id, qty, item.cost]);
+    await db.query(
+      "insert into stock_movement (entity_id, item_id, qty, kind, note, moved_at, moved_by, goods_receipt_id) values (1, $1, $2, 'receive', 'A-GRN-27-0001 · Uniform House Co., Ltd.', '2027-03-22 10:30:00', 'Khun Mai', $3)",
+      [item.id, qty, grn]);
+  }
+  await db.query("insert into document_sequence (entity_id, doc_type, next_no) values (1, 'grn', 2)");
+
+  // ----------------------------------------------------- health records, incidents
+  const k3 = (await db.query<{ id: number; name: string }>(
+    `select c.id, c.name from child c join child_year cy on cy.child_id = c.id and cy.year_id = 1 where c.entity_id = 1 and cy.class_name = 'K3/1' order by c.id`)).rows;
+  const others = (await db.query<{ id: number }>(
+    `select c.id from child c join child_year cy on cy.child_id = c.id and cy.year_id = 1 where c.entity_id = 1 and cy.class_name <> 'K3/1' order by c.id limit 6`)).rows;
+  // allergies, conditions, medication, diet
+  const healthPlan: [number, string | null, string | null, string | null, string | null][] = [
+    [k3[0].id, 'Peanuts', null, null, 'No nuts of any kind'],
+    [k3[3].id, null, 'Asthma', 'Inhaler in school bag, two puffs if wheezing', null],
+    [k3[7].id, 'Shellfish', null, null, null],
+    [others[0].id, 'Dust mites', 'Eczema', 'Moisturising cream after washing hands', null],
+    [others[2].id, null, null, null, 'No pork'],
+    [others[4].id, 'Egg', null, null, 'No egg, including in baked food'],
+  ];
+  for (const [childId, allergies, conditions, medications, dietary] of healthPlan) {
+    await db.query(
+      `insert into health_profile (child_id, entity_id, allergies, conditions, medications, dietary, hospital, vaccinations, updated_by, updated_on)
+       values ($1, 1, $2, $3, $4, $5, 'Example Hospital', 'Up to date, book seen at registration', 'Khun Mai', '2027-04-01')`, [childId, allergies, conditions, medications, dietary]);
+  }
+  for (const [i, k] of k3.entries()) {
+    await db.query(
+      `insert into health_log (entity_id, child_id, log_date, kind, detail, height_cm, weight_kg, recorded_by, created_at)
+       values (1, $1, '2027-04-01', 'growth', 'Height and weight check', $2, $3, 'Kru Ploy', '2027-04-01 09:30:00')`,
+      [k.id, 104 + (i * 7) % 11 + 0.5 * (i % 2), 16 + (i * 5) % 6 + 0.1 * (i % 7)]);
+  }
+  await db.query(
+    `insert into incident (entity_id, number, child_id, occurred_on, occurred_time, location, category, severity, description, action_taken, witnesses, parent_informed,
+                           parent_informed_at, parent_informed_how, follow_up, status, closed_by, closed_on, closed_note, reported_by, reported_by_id, created_at) values
+       (1, 'A-INC-27-0001', $1, '2027-04-01', '10:20', 'Playground, climbing frame', 'injury', 'first_aid', 'Slipped from the lowest rung and grazed the left knee.',
+        'Cleaned the graze and put on a plaster. Rested for ten minutes, then went back to play.', 'Kru Ploy', true, '2027-04-01 15:30', 'Told mother at pick-up (Kru Ploy)',
+        null, 'closed', 'Khun Mai', '2027-04-02', 'Healing well, no further action.', 'Kru Ploy', $3, '2027-04-01 10:45:00'),
+       (1, 'A-INC-27-0002', $2, '2027-04-05', '11:40', 'Classroom K3/1', 'illness', 'minor', 'Complained of a stomach ache before lunch and did not want to eat.',
+        'Rested in the sick bay. Temperature 37.2. Drank water.', null, false, null, null, 'Check at pick-up whether it has passed', 'open', null, null, null, 'Kru Ploy', $3, '2027-04-05 11:55:00')`,
+    [k3[1].id, k3[4].id, await uid('teacher.a')]);
+  await db.query("insert into document_sequence (entity_id, doc_type, next_no) values (1, 'incident', 3)");
 }

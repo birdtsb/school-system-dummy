@@ -3,11 +3,9 @@
 import { computeInvoiceLines, invoiceTotal, type Line, type PricedItem } from './billing';
 import { getDb, type Queryable } from './db';
 import { addDays } from './money';
+import { rulesFor, type Rules } from './settings';
 
-// DUMMY RULE: an invoice issued after the term's due date falls due this many days after issue.
-const LATE_ISSUE_DAYS = 7;
-
-export async function nextNumber(tx: Queryable, entityId: number, docType: 'invoice' | 'receipt' | 'application' | 'lead' | 'letter' | 'credit_note' | 'purchase_request'): Promise<number> {
+export async function nextNumber(tx: Queryable, entityId: number, docType: 'invoice' | 'receipt' | 'application' | 'lead' | 'letter' | 'credit_note' | 'purchase_request' | 'billing_note' | 'grn' | 'incident'): Promise<number> {
   const r = await tx.query<{ n: number }>(
     `insert into document_sequence (entity_id, doc_type, next_no) values ($1, $2, 2)
      on conflict (entity_id, doc_type) do update set next_no = document_sequence.next_no + 1
@@ -42,7 +40,7 @@ export async function log(tx: Queryable, action: string, subject: string, detail
 // ---------------------------------------------------------------- invoice run
 
 type ToBill = {
-  child_id: number; family_id: number; code: string; level_id: number; start_date: string;
+  child_id: number; family_id: number; code: string; name: string; level_id: number; class_id: number; class_name: string; start_date: string;
   subsidy_eligible: boolean; is_new: boolean; sibling_rank: number; prior_invoices: number; staff_child: boolean;
 };
 type TermRow = { id: number; year_id: number; year_name: string; seq: number; name: string; start_date: string; end_date: string; teaching_weeks: number; due_date: string };
@@ -52,13 +50,22 @@ const TERM_SQL = 'select t.*, y.name as year_name from term t join academic_year
 // child_year gives the child's current class in that year and the date they first joined it,
 // so a class move mid-year does not restart proration.
 const TO_BILL_SQL = `
-  select c.id as child_id, c.family_id, c.code, cy.level_id, cy.joined_date as start_date, c.subsidy_eligible, c.is_new, c.sibling_rank, c.staff_child,
+  select c.id as child_id, c.family_id, c.code, c.name, cy.level_id, cy.class_id, cy.class_name, cy.joined_date as start_date,
+         c.subsidy_eligible, c.is_new, c.sibling_rank, c.staff_child,
          (select count(*) from invoice i where i.child_id = c.id and i.kind = 'term') as prior_invoices
     from child c
     join child_year cy on cy.child_id = c.id and cy.status = 'active'`;
 
-/** Price list, optional choices and subsidy for one child, run through the billing rules. */
-async function linesForChild(tx: Queryable, entityId: number, term: TermRow, c: ToBill): Promise<Line[]> {
+/** The next invoice number and its Ref2 for the QR. One sequence covers term, programme and shop invoices. */
+export async function newInvoiceNumber(tx: Queryable, entityId: number, term: { seq: number; year_name: string }, rules: Rules): Promise<{ number: string; ref2: string }> {
+  const entity = (await tx.query<{ code: string }>('select code from entity where id = $1', [entityId])).rows[0];
+  const yy = term.year_name.slice(-2);
+  const seq = await nextNumber(tx, entityId, 'invoice');
+  return { number: `${entity.code}-${rules.prefix.invoice}-${yy}-${String(seq).padStart(5, '0')}`, ref2: `${yy}${term.seq}${String(seq).padStart(5, '0')}` };
+}
+
+/** Price list, optional choices, exclusions, extra charges and subsidy for one child, run through the billing rules. */
+async function linesForChild(tx: Queryable, entityId: number, term: TermRow, c: ToBill, rules: Rules): Promise<Line[]> {
   const items = (await tx.query<PricedItem>(
     `select f.id as "feeItemId", f.code, f.name, f.type, f.proratable, f.declared_category as "declaredCategory", p.amount
        from price_list p join fee_item f on f.id = p.fee_item_id
@@ -66,6 +73,13 @@ async function linesForChild(tx: Queryable, entityId: number, term: TermRow, c: 
     [entityId, term.year_id, c.level_id])).rows;
   const optional = (await tx.query<{ fee_item_id: number }>(
     'select fee_item_id from fee_assignment where child_id = $1', [c.child_id])).rows.map((r) => r.fee_item_id);
+  const excluded = (await tx.query<{ fee_item_id: number }>(
+    'select fee_item_id from fee_exclusion where child_id = $1 and term_id = $2', [c.child_id, term.id])).rows.map((r) => r.fee_item_id);
+  const charges = (await tx.query<{ description: string; amount: number }>(
+    `select description, amount from fee_charge
+      where entity_id = $1 and term_id = $2 and active
+        and ((scope = 'level' and level_id = $3) or (scope = 'class' and class_id = $4) or (scope = 'child' and child_id = $5))
+      order by case scope when 'level' then 1 when 'class' then 2 else 3 end, id`, [entityId, term.id, c.level_id, c.class_id, c.child_id])).rows;
   const subsidy = (await tx.query<{ amount: number }>(
     'select amount from subsidy_rate where entity_id = $1 and year_id = $2 and level_id = $3',
     [entityId, term.year_id, c.level_id])).rows[0]?.amount ?? 0;
@@ -78,6 +92,7 @@ async function linesForChild(tx: Queryable, entityId: number, term: TermRow, c: 
     items, optionalItemIds: optional, firstInvoice: c.is_new && c.prior_invoices === 0,
     termStart: term.start_date, termWeeks: term.teaching_weeks, startDate: c.start_date,
     siblingRank: c.sibling_rank, subsidyEligible: c.subsidy_eligible, subsidyAmount: subsidy,
+    rules, excludedItemIds: excluded, extraCharges: charges,
   });
 }
 
@@ -93,41 +108,79 @@ export async function previewFirstInvoice(entityId: number, childId: number): Pr
   if (!first?.d) return null;
   const term = await firstTermFor(db, first.d);
   if (!term) return null;
+  return previewTermInvoice(entityId, term.id, childId);
+}
+
+/** What one child's invoice for a term would contain, without issuing anything. */
+export async function previewTermInvoice(entityId: number, termId: number, childId: number): Promise<{ term: TermRow; lines: Line[]; total: number } | null> {
+  const db = await getDb();
+  const term = (await db.query<TermRow>(`${TERM_SQL} where t.id = $1`, [termId])).rows[0];
+  if (!term) return null;
   const c = (await db.query<ToBill>(`${TO_BILL_SQL} where c.entity_id = $1 and c.id = $2 and cy.year_id = $3`, [entityId, childId, term.year_id])).rows[0];
   if (!c) return null;
-  const lines = await linesForChild(db, entityId, term, c);
+  const lines = await linesForChild(db, entityId, term, c, await rulesFor(db, entityId));
   return { term, lines, total: invoiceTotal(lines) };
 }
 
+export type RunPreviewRow = { child_id: number; code: string; name: string; class_id: number; class_name: string; level_id: number; total: number; lines: number };
+
+/** Every child still to be invoiced for a term, with what their invoice would come to. Nothing is issued. */
+export async function previewRun(entityId: number, termId: number): Promise<RunPreviewRow[]> {
+  const db = await getDb();
+  const term = (await db.query<TermRow>(`${TERM_SQL} where t.id = $1`, [termId])).rows[0];
+  if (!term) return [];
+  const rules = await rulesFor(db, entityId);
+  const children = (await db.query<ToBill>(
+    `${TO_BILL_SQL}
+      where c.entity_id = $1 and cy.year_id = $3 and cy.joined_date <= $4::date
+        and not exists (select 1 from invoice i where i.child_id = c.id and i.term_id = $2 and i.kind = 'term')
+      order by cy.level_id, cy.class_name, c.name`, [entityId, termId, term.year_id, term.end_date])).rows;
+  const out: RunPreviewRow[] = [];
+  for (const c of children) {
+    const lines = await linesForChild(db, entityId, term, c, rules);
+    out.push({ child_id: c.child_id, code: c.code, name: c.name, class_id: c.class_id, class_name: c.class_name, level_id: c.level_id, total: invoiceTotal(lines), lines: lines.length });
+  }
+  return out;
+}
+
+export type RunChoice = { childId?: number | null; classIds?: number[] | null };
+
 /**
- * B1: one invoice per child per term. Bills every child enrolled in the term's year, skipping
- * children already invoiced and children who join after the term ends. Pass childId to bill one child.
+ * B1: one invoice per child per term. Bills the children chosen (everyone, some classes, or one child)
+ * who are enrolled in the term's year, skipping children already invoiced and children who join after
+ * the term ends. Each run is recorded as a bundle.
  */
-export async function generateInvoices(entityId: number, termId: number, issueDate: string, childId: number | null = null): Promise<number> {
+export async function runBilling(entityId: number, termId: number, issueDate: string, choice: RunChoice, by: string, scopeLabel: string, now: string): Promise<{ created: number; total: number; runId: number | null }> {
   const db = await getDb();
   return db.transaction(async (tx) => {
-    const entity = (await tx.query<{ code: string }>('select code from entity where id = $1', [entityId])).rows[0];
     const term = (await tx.query<TermRow>(`${TERM_SQL} where t.id = $1`, [termId])).rows[0];
-    const yy = term.year_name.slice(-2);
+    if (!term) return { created: 0, total: 0, runId: null };
+    const rules = await rulesFor(tx, entityId);
+    const classIds = choice.classIds && choice.classIds.length ? choice.classIds : null;
     const children = (await tx.query<ToBill>(
       `${TO_BILL_SQL}
         where c.entity_id = $1
           and cy.year_id = $5
           and ($3::int is null or c.id = $3)
+          and ($6::int[] is null or cy.class_id = any($6::int[]))
           and cy.joined_date <= $4::date
           and not exists (select 1 from invoice i where i.child_id = c.id and i.term_id = $2 and i.kind = 'term')
-        order by c.code`, [entityId, termId, childId, term.end_date, term.year_id])).rows;
+        order by c.code`, [entityId, termId, choice.childId ?? null, term.end_date, term.year_id, classIds])).rows;
+    if (children.length === 0) return { created: 0, total: 0, runId: null };
 
+    const runId = (await tx.query<{ id: number }>(
+      'insert into billing_run (entity_id, term_id, run_at, run_by, scope, invoices, total) values ($1, $2, $3, $4, $5, 0, 0) returning id',
+      [entityId, termId, now, by, scopeLabel])).rows[0].id;
     let created = 0;
+    let sum = 0;
     for (const c of children) {
-      const lines = await linesForChild(tx, entityId, term, c);
-      const seq = await nextNumber(tx, entityId, 'invoice');
-      const number = `${entity.code}-INV-${yy}-${String(seq).padStart(5, '0')}`;
-      const ref2 = `${yy}${term.seq}${String(seq).padStart(5, '0')}`;
+      const lines = await linesForChild(tx, entityId, term, c, rules);
+      const { number, ref2 } = await newInvoiceNumber(tx, entityId, term, rules);
+      const total = invoiceTotal(lines);
       const inv = await tx.query<{ id: number }>(
-        `insert into invoice (entity_id, family_id, child_id, term_id, number, issue_date, due_date, ref1, ref2, total)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
-        [entityId, c.family_id, c.child_id, termId, number, issueDate, term.due_date > issueDate ? term.due_date : addDays(issueDate, LATE_ISSUE_DAYS), c.code, ref2, invoiceTotal(lines)]);
+        `insert into invoice (entity_id, family_id, child_id, term_id, number, issue_date, due_date, ref1, ref2, total, billing_run_id)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
+        [entityId, c.family_id, c.child_id, termId, number, issueDate, term.due_date > issueDate ? term.due_date : addDays(issueDate, rules.lateIssueDays), c.code, ref2, total, runId]);
       for (const l of lines) {
         await tx.query(
           `insert into invoice_line (invoice_id, fee_item_id, kind, description, unit_price, proration_num, proration_den, gross, discount, discount_reason, net)
@@ -136,10 +189,18 @@ export async function generateInvoices(entityId: number, termId: number, issueDa
       }
       await applyFamilyCredit(tx, entityId, c.family_id, inv.rows[0].id, issueDate);
       created++;
+      sum += total;
     }
-    await log(tx, 'invoice_run', `entity ${entityId} term ${termId}`, `${created} invoices`);
-    return created;
+    await tx.query('update billing_run set invoices = $2, total = $3 where id = $1', [runId, created, sum]);
+    await log(tx, 'invoice_run', `${term.year_name} ${term.name}: ${scopeLabel}`, `${created} invoices, THB ${(sum / 100).toFixed(2)}`, entityId);
+    return { created, total: sum, runId };
   });
+}
+
+/** Issue every invoice still to be issued for a term, or one child's. Kept for the callers that want only the count. */
+export async function generateInvoices(entityId: number, termId: number, issueDate: string, childId: number | null = null): Promise<number> {
+  const r = await runBilling(entityId, termId, issueDate, { childId }, 'System', childId ? 'one child' : 'whole school', `${issueDate} 09:00:00`);
+  return r.created;
 }
 
 // ------------------------------------------------------------ posting payments
@@ -169,6 +230,19 @@ type PostArgs = {
   channel: MoneyChannel; paidAt: string; bankRef: string | null; recordedBy?: string; reference?: string | null;
 };
 
+/**
+ * A numbered receipt for a settlement. "money" is for money received. "credit" is for family credit used
+ * on an invoice: the money was receipted when it first arrived, so this one says no new money was received.
+ */
+export async function issueReceipt(tx: Queryable, entityId: number, paymentId: number, at: string, kind: 'money' | 'credit'): Promise<string> {
+  const entity = (await tx.query<{ code: string }>('select code from entity where id = $1', [entityId])).rows[0];
+  const rules = await rulesFor(tx, entityId);
+  const seq = await nextNumber(tx, entityId, 'receipt');
+  const number = `${entity.code}-${rules.prefix.receipt}-${at.slice(2, 4)}-${String(seq).padStart(5, '0')}`;
+  await tx.query('insert into receipt (entity_id, payment_id, number, issued_at, kind) values ($1, $2, $3, $4, $5)', [entityId, paymentId, number, at, kind]);
+  return number;
+}
+
 /** B5 and B8: allocate to the named invoice; anything over becomes family credit. One receipt per payment. */
 export async function postPayment(tx: Queryable, a: PostArgs): Promise<number> {
   const pay = await tx.query<{ id: number }>(
@@ -187,10 +261,7 @@ export async function postPayment(tx: Queryable, a: PostArgs): Promise<number> {
   }
   await refreshInvoiceStatus(tx, a.invoiceId);
 
-  const entity = (await tx.query<{ code: string }>('select code from entity where id = $1', [a.entityId])).rows[0];
-  const seq = await nextNumber(tx, a.entityId, 'receipt');
-  await tx.query('insert into receipt (entity_id, payment_id, number, issued_at) values ($1, $2, $3, $4)',
-    [a.entityId, paymentId, `${entity.code}-RC-27-${String(seq).padStart(5, '0')}`, a.paidAt]);
+  await issueReceipt(tx, a.entityId, paymentId, a.paidAt, 'money');
   return paymentId;
 }
 
@@ -199,8 +270,8 @@ export async function familyCreditBalance(tx: Queryable, familyId: number): Prom
 }
 
 /**
- * B8: use the family's credit on an invoice. Nothing new is received, so there is no receipt:
- * the credit goes down and the invoice is settled by a payment of channel "family_credit".
+ * B8: use the family's credit on an invoice. The credit goes down and the invoice is settled by a
+ * payment of channel "family_credit". The invoice still gets a receipt, marked as paid from credit.
  */
 export async function applyFamilyCredit(tx: Queryable, entityId: number, familyId: number, invoiceId: number, date: string): Promise<number> {
   const use = Math.min(await familyCreditBalance(tx, familyId), Math.max(await outstanding(tx, invoiceId), 0));
@@ -212,6 +283,7 @@ export async function applyFamilyCredit(tx: Queryable, entityId: number, familyI
   await tx.query('insert into payment_allocation (payment_id, invoice_id, amount) values ($1, $2, $3)', [pay, invoiceId, use]);
   await tx.query('insert into family_credit (entity_id, family_id, payment_id, amount, note, created_on) values ($1, $2, $3, $4, $5, $6)',
     [entityId, familyId, pay, -use, `Used on ${number}`, date]);
+  await issueReceipt(tx, entityId, pay, `${date} 00:00:00`, 'credit');
   await refreshInvoiceStatus(tx, invoiceId);
   return use;
 }

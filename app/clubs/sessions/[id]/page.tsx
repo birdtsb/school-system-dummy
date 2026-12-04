@@ -3,6 +3,9 @@ import { canTeachSession } from '@/lib/access';
 import { guard } from '@/lib/auth';
 import { notFound } from 'next/navigation';
 import { cancelSessionAction, clubMakeupAction, saveAttendanceAction } from '../../../actions';
+import { dropInAction, moveSessionAction } from '../../../programme-actions';
+import { can } from '@/lib/apps';
+import { fmt } from '@/lib/money';
 import { WEEKDAYS } from '@/lib/club-rules';
 import { sessionRoster } from '@/lib/clubs';
 import { currentEntity } from '@/lib/context';
@@ -14,6 +17,7 @@ export const dynamic = 'force-dynamic';
 type Session = {
   id: number; slot_id: number; club_id: number; club: string; session_date: string; status: string; weekday: number; start_time: string; end_time: string;
   room: string; capacity: number; instructor_id: number; slot_instructor_id: number; instructor_present: boolean | null; note: string | null;
+  day_rate: number | null; level_ids: number[]; open_to_external: boolean; year_id: number;
 };
 type Alt = { id: number; session_date: string; weekday: number; start_time: string; capacity: number; expected: number };
 
@@ -24,8 +28,8 @@ export default async function SessionPage({ params, searchParams }: { params: Pr
   const entity = await currentEntity();
   const s = await one<Session>(
     `select x.id, x.slot_id, sl.club_id, c.name as club, x.session_date, x.status, sl.weekday, sl.start_time, sl.end_time, sl.room, sl.capacity,
-            x.instructor_id, sl.instructor_id as slot_instructor_id, x.instructor_present, x.note
-       from club_session x join club_slot sl on sl.id = x.slot_id join club c on c.id = sl.club_id
+            x.instructor_id, sl.instructor_id as slot_instructor_id, x.instructor_present, x.note, c.day_rate, c.level_ids, c.open_to_external, t.year_id
+       from club_session x join club_slot sl on sl.id = x.slot_id join club c on c.id = sl.club_id join term t on t.id = sl.term_id
       where x.id = $1 and x.entity_id = $2`, [Number(id), entity.id]);
   if (!s) notFound();
   if (!(await canTeachSession(user, s.id))) notFound();
@@ -44,6 +48,12 @@ export default async function SessionPage({ params, searchParams }: { params: Pr
         and x.session_date between $4::date and $5::date
       order by x.session_date`, [s.club_id, entity.id, s.id, addDays(s.session_date, -14), addDays(s.session_date, 14)]);
 
+  const office = can(user.role, 'clubs');
+  const dropInKids = office && s.day_rate && s.status !== 'cancelled' ? await q<{ id: number; label: string }>(
+    `select c.id, coalesce(cy.class_name, 'not a student') || ' · ' || c.name as label
+       from child c left join child_year cy on cy.child_id = c.id and cy.year_id = $2 and cy.status = 'active'
+      where c.entity_id = $1 and c.exit_date is null and ((c.external and $3::boolean) or (not c.external and cy.level_id = any($4::int[])))
+      order by c.external, cy.class_name, c.name`, [entity.id, s.year_id, s.open_to_external, s.level_ids ?? []]) : [];
   const expected = roster.filter((r) => !r.away_to);
   const cancelled = s.status === 'cancelled';
   const movable = roster.filter((r) => r.kind === 'regular' && !r.away_to);
@@ -74,8 +84,10 @@ export default async function SessionPage({ params, searchParams }: { params: Pr
                       <td>
                         <Link href={`/children/${r.child_id}`}>{r.name}</Link> <span className="muted small">{r.code}</span>{' '}
                         {r.kind === 'guest' && <span className="pill warn">guest from another slot</span>}
+                        {r.kind === 'dropin' && <span className="pill info">drop-in</span>}
+                        {r.has_alert && <span className="pill bad" title="See the health record">health note</span>}
                       </td>
-                      <td>{r.class_name}</td>
+                      <td>{r.external ? <span className="pill warn">not a student</span> : r.class_name}</td>
                       {r.away_to ? (
                         <td colSpan={3}><span className="pill info">attending {r.away_to} instead</span></td>
                       ) : (
@@ -107,6 +119,33 @@ export default async function SessionPage({ params, searchParams }: { params: Pr
             </p>
           </div>
         </form>
+      )}
+
+      {dropInKids.length > 0 && (
+        <div className="panel">
+          <h2>Add a drop-in for this day</h2>
+          <form action={dropInAction} className="row">
+            <input type="hidden" name="sessionId" value={s.id} />
+            <select name="childId" className="pick" defaultValue="" required>
+              <option value="" disabled>Child who comes for this day only</option>
+              {dropInKids.filter((k) => !roster.some((r) => r.child_id === k.id)).map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}
+            </select>
+            <button className="btn ghost">Add at THB {fmt(s.day_rate ?? 0)}</button>
+            <span className="muted small">Charged on the next programme invoice run.</span>
+          </form>
+        </div>
+      )}
+
+      {office && s.status !== 'held' && (
+        <div className="panel">
+          <h2>Move this session to another date</h2>
+          <form action={moveSessionAction} className="row">
+            <input type="hidden" name="sessionId" value={s.id} />
+            <input type="date" name="newDate" className="date" required aria-label="New date" />
+            <input type="text" name="reason" className="reason" placeholder="Reason, e.g. clashes with sports day" required />
+            <button className="btn ghost">Move</button>
+          </form>
+        </div>
       )}
 
       {s.status === 'scheduled' && (

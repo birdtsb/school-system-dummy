@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import { addDutyAction, copyStaffingAction, saveDutiesAction, saveStaffingAction, setCoverAction } from '../ops-actions';
+import { pickTab, Tabs } from '@/components/Tabs';
 import { guard } from '@/lib/auth';
 import { currentEntity, currentYear, demoToday, years } from '@/lib/context';
 import { getDb, q } from '@/lib/db';
@@ -12,9 +13,10 @@ type ClassRow = { id: number; name: string; level: string; enrolled: number; hom
 type Person = { id: number; name: string; kind: string; position: string };
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
 
-export default async function Roster({ searchParams }: { searchParams: Promise<{ term?: string; msg?: string; err?: string }> }) {
+export default async function Roster({ searchParams }: { searchParams: Promise<{ term?: string; tab?: string; msg?: string; err?: string }> }) {
   await guard('roster');
-  const { term: termParam, msg, err } = await searchParams;
+  const { term: termParam, msg, err, tab: tabParam } = await searchParams;
+  const tab = pickTab(tabParam, ['classes', 'duties', 'cover', 'workload'] as const);
   const entity = await currentEntity();
   const year = await currentYear();
   const today = await demoToday();
@@ -60,6 +62,12 @@ export default async function Roster({ searchParams }: { searchParams: Promise<{
       {msg && <div className="msg">{msg}</div>}
       {err && <div className="err">{err}</div>}
 
+      <Tabs base={`/roster?term=${term.id}`} current={tab} tabs={[
+        { key: 'classes', label: 'Class staffing (year)', count: unstaffed || null }, { key: 'duties', label: 'Duties (term)', count: warnings.length || null },
+        { key: 'cover', label: 'Cover for leave', count: cover.filter((c) => !c.cover).length || null }, { key: 'workload', label: 'Workload' },
+      ]} />
+
+      {tab === 'classes' && (
       <div className="panel scroll">
         <h2>Class staffing for {year.name}</h2>
         {unstaffed > 0 && previous && classes.every((c) => !c.homeroom && !c.co_teacher && !c.assistant) && (
@@ -90,10 +98,13 @@ export default async function Roster({ searchParams }: { searchParams: Promise<{
         </form>
       </div>
 
+      )}
+
+      {tab === 'duties' && (
       <div className="panel scroll">
         <div className="row" style={{ justifyContent: 'space-between' }}>
           <h2 style={{ margin: 0 }}>Duties for {term.name}</h2>
-          <div className="row">{terms.map((t) => <Link key={t.id} href={`/roster?term=${t.id}`} className={`btn small ${t.id === term.id ? '' : 'ghost'}`}>{t.name}</Link>)}</div>
+          <div className="row">{terms.map((t) => <Link key={t.id} href={`/roster?tab=duties&term=${t.id}`} className={`btn small ${t.id === term.id ? '' : 'ghost'}`}>{t.name}</Link>)}</div>
         </div>
         <p className="muted small">{term.start_date} to {term.end_date}. The same person does the duty on that weekday all term.</p>
         {duties.length === 0 ? <p className="muted">No duties set for this term yet.</p> : (
@@ -130,6 +141,9 @@ export default async function Roster({ searchParams }: { searchParams: Promise<{
         )}
       </div>
 
+      )}
+
+      {tab === 'cover' && (
       <div className="panel scroll">
         <h2>Cover needed in the next 30 days</h2>
         {cover.length === 0 ? <p className="muted">No homeroom teacher has approved leave in the next 30 days.</p> : (
@@ -154,6 +168,9 @@ export default async function Roster({ searchParams }: { searchParams: Promise<{
         )}
       </div>
 
+      )}
+
+      {tab === 'workload' && (
       <div className="panel scroll">
         <h2>Workload, {term.name}</h2>
         <table>
@@ -165,6 +182,7 @@ export default async function Roster({ searchParams }: { searchParams: Promise<{
           </tbody>
         </table>
       </div>
+      )}
     </>
   );
 }

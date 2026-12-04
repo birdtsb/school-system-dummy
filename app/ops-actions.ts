@@ -12,7 +12,7 @@ import { createEvent, deleteEvent } from '@/lib/calendar';
 import { cancelLeave, decideLeave, registerAsInstructor, requestLeave } from '@/lib/hr';
 import { addDuty, copyStaffing, saveClassStaffing, saveDuties, setCover } from '@/lib/roster';
 import { createPurchaseRequest, markPurchased, pettyCashOut, replenishPettyCash, setPettyCashFloat } from '@/lib/purchasing';
-import { moveStock, sellToChild } from '@/lib/stock';
+import { addStockItem, moveStock, receiveGoods, sellToChild } from '@/lib/stock';
 
 const refresh = () => revalidatePath('/', 'layout');
 const back = (path: string, problem: string | null | undefined, ok?: string) =>
@@ -102,21 +102,53 @@ export async function stockMoveAction(formData: FormData) {
   const user = await guard('stock');
   const entity = await currentEntity();
   const today = await demoToday();
-  const kind = formData.get('kind') === 'adjust' ? 'adjust' : 'receive';
-  const problem = await moveStock(entity.id, Number(formData.get('itemId')), Number(formData.get('qty')), kind, String(formData.get('note') ?? ''), user.display_name, `${today} ${clockTime()}:00`);
+  const problem = await moveStock(entity.id, Number(formData.get('itemId')), Number(formData.get('qty')), 'adjust', String(formData.get('note') ?? ''), user.display_name, `${today} ${clockTime()}:00`);
   refresh();
-  back('/stock', problem, kind === 'receive' ? 'Delivery recorded' : 'Stock adjusted');
+  back('/stock?tab=stock', problem, 'Stock adjusted');
 }
+
+const money = (v: FormDataEntryValue | null | undefined) => Math.round(Number(String(v ?? '').replace(/,/g, '')) * 100) || 0;
 
 export async function sellAction(formData: FormData) {
   const user = await guard('stock');
   const entity = await currentEntity();
   const today = await demoToday();
-  const lines = [1, 2, 3, 4].map((n) => ({ itemId: Number(formData.get(`item${n}`)), qty: Number(formData.get(`qty${n}`)) }));
-  const r = await sellToChild(entity.id, Number(formData.get('childId')), lines, today, user.display_name, `${today} ${clockTime()}:00`);
+  const items = formData.getAll('item');
+  const qtys = formData.getAll('qty');
+  const lines = items.map((it, i) => ({ itemId: Number(it), qty: Number(qtys[i] || (it ? 1 : 0)) }));
+  const descs = formData.getAll('otherDesc');
+  const amounts = formData.getAll('otherAmount');
+  const others = descs.map((d, i) => ({ description: String(d), amount: money(amounts[i]) }));
+  const r = await sellToChild(entity.id, Number(formData.get('childId')), lines, today, user.display_name, `${today} ${clockTime()}:00`, others);
   refresh();
-  if (r.invoiceId) redirect(user.role === 'admin' ? `/stock?msg=${encodeURIComponent('Sale recorded. An invoice with a QR code was created for the family')}` : `/invoices/${r.invoiceId}`);
-  back('/stock', r.error);
+  if (r.invoiceId) redirect(user.role === 'admin' ? `/stock?tab=sell&msg=${encodeURIComponent('Sale recorded. An invoice with a QR code was created for the family')}` : `/invoices/${r.invoiceId}`);
+  back('/stock?tab=sell', r.error);
+}
+
+export async function receiveGoodsAction(formData: FormData) {
+  const user = await guard('stock');
+  const entity = await currentEntity();
+  const today = await demoToday();
+  const items = formData.getAll('item');
+  const qtys = formData.getAll('qty');
+  const costs = formData.getAll('cost');
+  const r = await receiveGoods(entity.id, {
+    supplier: String(formData.get('supplier') ?? ''), deliveryRef: String(formData.get('deliveryRef') ?? ''), purchaseRequestId: Number(formData.get('purchaseRequestId')) || null,
+    note: String(formData.get('note') ?? ''), receivedOn: String(formData.get('receivedOn') || today),
+    lines: items.map((it, i) => ({ itemId: Number(it), qty: Number(qtys[i] || 0), unitCost: money(costs[i]) })),
+  }, user.display_name, `${today} ${clockTime()}:00`);
+  refresh();
+  if (r.id) redirect(`/print/grn/${r.id}?msg=${encodeURIComponent(`${r.number} recorded and added to stock`)}`);
+  back('/stock?tab=receive', r.error);
+}
+
+export async function addStockItemAction(formData: FormData) {
+  await guard('stock');
+  const entity = await currentEntity();
+  const text = (k: string) => String(formData.get(k) ?? '');
+  const problem = await addStockItem(entity.id, { sku: text('sku'), name: text('name'), category: text('category'), size: text('size'), price: money(formData.get('price')), reorderLevel: Number(formData.get('reorderLevel') || 0) });
+  refresh();
+  back('/stock?tab=stock', problem, 'Item added. Receive a delivery to put it in stock');
 }
 
 // --------------------------------------------------------------------- calendar
@@ -155,7 +187,7 @@ export async function createPrAction(formData: FormData) {
     category: text('category'), description: text('description'), supplier: text('supplier'), amount: Math.round(Number(text('amount').replace(/,/g, '')) * 100) || 0, neededBy: text('neededBy'),
   }, { id: user.id, name: user.display_name, role: user.role }, today, `${today} ${clockTime()}:00`);
   refresh();
-  back('/purchasing', problem, 'Request sent for approval');
+  back('/purchasing?tab=requests', problem, 'Request sent for approval');
 }
 
 const moneyRoles = ['owner', 'director', 'finance'];
@@ -167,7 +199,7 @@ export async function markPurchasedAction(formData: FormData) {
   const problem = await markPurchased(entity.id, Number(formData.get('requestId')), Math.round(Number(String(formData.get('actual') ?? '').replace(/,/g, '')) * 100) || 0,
     String(formData.get('paidFrom') ?? ''), String(formData.get('receiptRef') ?? ''), await demoToday(), user.display_name);
   refresh();
-  back('/purchasing', problem, 'Marked as bought');
+  back('/purchasing?tab=requests', problem, 'Marked as bought');
 }
 
 export async function pettyCashAction(formData: FormData) {
@@ -181,7 +213,7 @@ export async function pettyCashAction(formData: FormData) {
     : what === 'float' ? await setPettyCashFloat(entity.id, amount, today, user.display_name)
       : await pettyCashOut(entity.id, amount, String(formData.get('category') ?? ''), String(formData.get('description') ?? ''), today, user.display_name);
   refresh();
-  back('/purchasing', problem, what === 'replenish' ? 'Petty cash topped up to the float' : what === 'float' ? 'Float set' : 'Petty cash expense recorded');
+  back('/purchasing?tab=cash', problem, what === 'replenish' ? 'Petty cash topped up to the float' : what === 'float' ? 'Float set' : 'Petty cash expense recorded');
 }
 
 // ----------------------------------------------------------------------- roster
@@ -197,7 +229,7 @@ export async function saveStaffingAction(formData: FormData) {
   const rows = ids.map((id) => ({ classId: id, homeroom: Number(formData.get(`homeroom_${id}`)), co_teacher: Number(formData.get(`co_teacher_${id}`)), assistant: Number(formData.get(`assistant_${id}`)) }));
   const problem = await saveClassStaffing(entity.id, year.id, rows);
   refresh();
-  back('/roster', problem, 'Class staffing saved for the year');
+  back('/roster?tab=classes', problem, 'Class staffing saved for the year');
 }
 
 export async function copyStaffingAction(formData: FormData) {
@@ -205,7 +237,7 @@ export async function copyStaffingAction(formData: FormData) {
   const entity = await currentEntity();
   const n = await copyStaffing(entity.id, Number(formData.get('fromYearId')), (await currentYear()).id);
   refresh();
-  back('/roster', null, n ? `${n} assignments carried forward` : 'Nothing to carry forward');
+  back('/roster?tab=classes', null, n ? `${n} assignments carried forward` : 'Nothing to carry forward');
 }
 
 export async function saveDutiesAction(formData: FormData) {
@@ -218,7 +250,7 @@ export async function saveDutiesAction(formData: FormData) {
   });
   await saveDuties(entity.id, termId, grid);
   refresh();
-  back(`/roster?term=${termId}`, null, 'Duties saved for the term');
+  back(`/roster?tab=duties&term=${termId}`, null, 'Duties saved for the term');
 }
 
 export async function addDutyAction(formData: FormData) {
@@ -227,7 +259,7 @@ export async function addDutyAction(formData: FormData) {
   const termId = Number(formData.get('termId'));
   const problem = await addDuty(entity.id, termId, String(formData.get('name') ?? ''), String(formData.get('start') ?? ''), String(formData.get('end') ?? ''));
   refresh();
-  back(`/roster?term=${termId}`, problem, 'Duty added. Now choose who does it each day');
+  back(`/roster?tab=duties&term=${termId}`, problem, 'Duty added. Now choose who does it each day');
 }
 
 export async function setCoverAction(formData: FormData) {
@@ -235,5 +267,5 @@ export async function setCoverAction(formData: FormData) {
   const entity = await currentEntity();
   const problem = await setCover(entity.id, Number(formData.get('classId')), String(formData.get('date') ?? ''), Number(formData.get('staffId')));
   refresh();
-  back('/roster', problem, 'Cover saved. That person can take the class register on the day');
+  back('/roster?tab=cover', problem, 'Cover saved. That person can take the class register on the day');
 }

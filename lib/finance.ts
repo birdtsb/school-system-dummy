@@ -6,6 +6,7 @@ import { familyCreditBalance, log, nextNumber, outstanding, postPayment, refresh
 import { getDb, type Queryable } from './db';
 import { canDecide, requiredRole, splitInstalments, type ApprovalKind, type NeedsRole } from './finance-rules';
 import { fmt, roundTo } from './money';
+import { rulesFor } from './settings';
 
 export type Person = { id: number; name: string; role: Role };
 
@@ -106,7 +107,7 @@ export async function requestCreditNote(entityId: number, invoiceId: number, lin
     if (typeof checked === 'string') return checked;
     await createApproval(tx, {
       entityId, kind: 'credit_note', title: `Credit note of THB ${fmt(checked.total)} on ${inv.number}`, amount: checked.total, familyId: inv.family_id, invoiceId,
-      payload: { lines: checked.rows.map((r) => ({ invoiceLineId: r.invoiceLineId, amount: r.amount })) }, reason, needs: requiredRole('credit_note', { amount: checked.total }),
+      payload: { lines: checked.rows.map((r) => ({ invoiceLineId: r.invoiceLineId, amount: r.amount })) }, reason, needs: requiredRole('credit_note', { amount: checked.total }, await rulesFor(tx, entityId)),
     }, who, now);
     return null;
   });
@@ -122,7 +123,7 @@ export async function issueCreditNote(tx: Queryable, entityId: number, invoiceId
   const inv = (await tx.query<{ family_id: number; number: string }>('select family_id, number from invoice where id = $1 and entity_id = $2', [invoiceId, entityId])).rows[0];
   const entity = (await tx.query<{ code: string }>('select code from entity where id = $1', [entityId])).rows[0];
   const seq = await nextNumber(tx, entityId, 'credit_note');
-  const number = `${entity.code}-CN-${date.slice(2, 4)}-${String(seq).padStart(4, '0')}`;
+  const number = `${entity.code}-${(await rulesFor(tx, entityId)).prefix.creditNote}-${date.slice(2, 4)}-${String(seq).padStart(4, '0')}`;
 
   // Money already received beyond the invoice's new value goes back to the family as credit.
   let excess = checked.total - Math.max(await outstanding(tx, invoiceId), 0);
@@ -212,7 +213,7 @@ export async function requestDiscount(entityId: number, d: DiscountPayload, reas
     const size = d.percent ? `${d.percent}% of tuition` : `THB ${fmt(d.amount!)} a term`;
     await createApproval(tx, {
       entityId, kind: 'discount', title: `${d.kind[0].toUpperCase()}${d.kind.slice(1)} discount for ${child.name}: ${size}, ${term ? term.label : 'every term from now on'}`,
-      amount: d.amount ?? 0, familyId: child.family_id, payload: d, reason, needs: requiredRole('discount', { percent: d.percent, amount: d.amount ?? undefined }),
+      amount: d.amount ?? 0, familyId: child.family_id, payload: d, reason, needs: requiredRole('discount', { percent: d.percent, amount: d.amount ?? undefined }, await rulesFor(tx, entityId)),
     }, who, now);
     return null;
   });
@@ -254,11 +255,12 @@ export async function endDiscount(entityId: number, entitlementId: number): Prom
 // -------------------------------------------------------------- instalment plans
 
 export async function requestInstalmentPlan(entityId: number, invoiceId: number, count: number, firstDue: string, reason: string, who: Person, now: string): Promise<string | null> {
-  if (!(count >= 2 && count <= 6)) return 'Choose between 2 and 6 instalments.';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(firstDue)) return 'A date for the first instalment is required.';
   if (!reason.trim()) return 'A reason is required.';
   const db = await getDb();
   return db.transaction(async (tx) => {
+    const most = (await rulesFor(tx, entityId)).maxInstalments;
+    if (!(count >= 2 && count <= most)) return `Choose between 2 and ${most} instalments.`;
     const inv = (await tx.query<{ number: string; family_id: number }>('select number, family_id from invoice where id = $1 and entity_id = $2', [invoiceId, entityId])).rows[0];
     if (!inv) return 'Invoice not found.';
     const due = await outstanding(tx, invoiceId);
@@ -313,6 +315,32 @@ export async function amountToAsk(tx: Queryable, invoiceId: number, today: strin
   return next ? Math.min(due, next.amount - next.paid) : due;
 }
 
+// ---------------------------------------------------------------- billing notes
+
+/** One document that gathers a family's open invoices, with what is still owed on each (ใบวางบิล). */
+export async function issueBillingNote(entityId: number, familyId: number, invoiceIds: number[], by: string, today: string): Promise<{ id?: number; error?: string }> {
+  const db = await getDb();
+  return db.transaction(async (tx) => {
+    const entity = (await tx.query<{ code: string }>('select code from entity where id = $1', [entityId])).rows[0];
+    const open = (await tx.query<{ id: number; due: number; due_date: string }>(
+      `select i.id, i.total - invoice_paid(i.id) as due, i.due_date from invoice i
+        where i.entity_id = $1 and i.family_id = $2 and i.total > invoice_paid(i.id) and ($3::int[] is null or i.id = any($3::int[])) order by i.id`,
+      [entityId, familyId, invoiceIds.length ? invoiceIds : null])).rows;
+    if (open.length === 0) return { error: 'This family has no open invoice to put on a billing note.' };
+    const rules = await rulesFor(tx, entityId);
+    const seq = await nextNumber(tx, entityId, 'billing_note');
+    const number = `${entity.code}-${rules.prefix.billingNote}-${today.slice(2, 4)}-${String(seq).padStart(4, '0')}`;
+    const latest = open.reduce((d, i) => (i.due_date > d ? i.due_date : d), today);
+    const total = open.reduce((s, i) => s + i.due, 0);
+    const id = (await tx.query<{ id: number }>(
+      'insert into billing_note (entity_id, family_id, number, issue_date, due_date, total, created_by) values ($1, $2, $3, $4, $5, $6, $7) returning id',
+      [entityId, familyId, number, today, latest, total, by])).rows[0].id;
+    for (const i of open) await tx.query('insert into billing_note_invoice (billing_note_id, invoice_id, amount) values ($1, $2, $3)', [id, i.id, i.due]);
+    await log(tx, 'billing_note_issued', number, `${open.length} invoices, THB ${fmt(total)}`, entityId);
+    return { id };
+  });
+}
+
 // -------------------------------------------------------------- counter payments
 
 /** Cash or card taken at the school office. A receipt is issued at once; the money reaches the bank later. */
@@ -340,7 +368,6 @@ export async function unbankedTakings(tx: Queryable, entityId: number): Promise<
       group by p.channel`, [entityId])).rows;
 }
 
-export const CARD_FEE_LIMIT = 0.03; // a settlement short by more than this is not treated as a card fee
 
 /**
  * Match one bank credit to all the counter takings of a channel not yet banked. A cash deposit must
@@ -357,8 +384,9 @@ export async function matchCounterDeposit(entityId: number, lineId: number, chan
     const total = pays.reduce((s, p) => s + p.amount, 0);
     if (pays.length === 0) return `There are no ${channel} takings waiting to be banked.`;
     const fee = total - line.amount;
+    const feeLimit = (await rulesFor(tx, entityId)).cardFeeLimitPct / 100; // a settlement short by more than this is not treated as a card fee
     if (channel === 'cash' && fee !== 0) return `The deposit is THB ${fmt(line.amount)} but the cash receipts not yet banked come to THB ${fmt(total)}.`;
-    if (channel === 'card' && (fee < 0 || fee > total * CARD_FEE_LIMIT)) return `The settlement of THB ${fmt(line.amount)} does not fit card takings of THB ${fmt(total)}.`;
+    if (channel === 'card' && (fee < 0 || fee > total * feeLimit)) return `The settlement of THB ${fmt(line.amount)} does not fit card takings of THB ${fmt(total)}.`;
     for (const p of pays) await tx.query("insert into statement_match values ($1, $2, $3, 'manual')", [lineId, p.id, p.amount]);
     await tx.query("update bank_statement_line set classification = 'receipt', fee = $2 where id = $1", [lineId, fee]);
     await log(tx, 'counter_deposit_matched', `statement line ${lineId}`, `${pays.length} ${channel} payments${fee ? `, fee THB ${fmt(fee)}` : ''}`, entityId);

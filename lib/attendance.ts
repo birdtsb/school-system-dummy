@@ -2,9 +2,9 @@
 
 import { closureOn } from './calendar';
 import { getDb, type Queryable } from './db';
+import { rulesFor } from './settings';
 
 export const STUDENT_STATUS = ['present', 'late', 'absent', 'leave'] as const;
-export const LATE_AFTER = '08:00'; // DUMMY RULE: a clock-in after this time counts as late
 
 export function isWeekend(date: string): boolean {
   const d = new Date(date + 'T00:00:00Z').getUTCDay();
@@ -103,10 +103,11 @@ export async function clock(entityId: number, staffId: number, date: string, tim
       'select check_in, check_out from staff_attendance where staff_id = $1 and work_date = $2', [staffId, date])).rows[0];
     if (direction === 'in') {
       if (row?.check_in) return `Already clocked in at ${row.check_in}.`;
+      const lateAfter = (await rulesFor(tx, entityId)).lateAfter;
       await tx.query(
         `insert into staff_attendance (staff_id, work_date, check_in, status) values ($1, $2, $3, $4)
          on conflict (staff_id, work_date) do update set check_in = excluded.check_in, status = excluded.status`,
-        [staffId, date, time, time > LATE_AFTER ? 'late' : 'present']);
+        [staffId, date, time, time > lateAfter ? 'late' : 'present']);
     } else {
       if (!row?.check_in) return 'Clock in first.';
       await tx.query('update staff_attendance set check_out = $3 where staff_id = $1 and work_date = $2', [staffId, date, time]);

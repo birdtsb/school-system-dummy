@@ -11,10 +11,11 @@ export const dynamic = 'force-dynamic';
 
 type Slot = {
   id: number; club_id: number; club: string; term_id: number; term: string; year_id: number; weekday: number; start_time: string; end_time: string;
-  room: string; instructor: string; instructor_kind: string; capacity: number; fee_per_term: number; min_level: number; max_level: number;
+  room: string; instructor: string; instructor_kind: string; capacity: number; fee_per_term: number; level_ids: number[]; open_to_external: boolean;
+  kind: string; fee_basis: string; day_rate: number | null; programme_fee: number | null; own_from: string | null; own_to: string | null;
 };
 type Member = {
-  id: number; child_id: number; code: string; name: string; class_name: string | null; status: string; start_date: string; end_date: string | null;
+  id: number; child_id: number; code: string; name: string; class_name: string | null; external: boolean; status: string; start_date: string; end_date: string | null;
   reason: string | null; created_at: string; invoice_id: number | null; invoice_number: string | null; invoice_status: string | null;
   swapped_in: boolean; present: number; marked: number;
 };
@@ -28,14 +29,15 @@ export default async function SlotPage({ params, searchParams }: { params: Promi
   const entity = await currentEntity();
   const today = await demoToday();
   const slot = await one<Slot>(
-    `select s.*, c.name as club, c.min_level, c.max_level, y.name || ' ' || t.name as term, t.year_id, i.name as instructor, i.kind as instructor_kind
+    `select s.*, c.name as club, c.level_ids, c.open_to_external, c.kind, c.fee_basis, c.day_rate, c.programme_fee, s.start_date as own_from, s.end_date as own_to,
+            y.name || ' ' || t.name as term, t.year_id, i.name as instructor, i.kind as instructor_kind
        from club_slot s join club c on c.id = s.club_id join term t on t.id = s.term_id join academic_year y on y.id = t.year_id
        join instructor i on i.id = s.instructor_id
       where s.id = $1 and s.entity_id = $2`, [Number(id), entity.id]);
   if (!slot) notFound();
 
   const all = await q<Member>(
-    `select e.id, e.child_id, c.code, c.name, cy.class_name, e.status, e.start_date, e.end_date, e.reason, e.created_at,
+    `select e.id, e.child_id, c.code, c.name, cy.class_name, c.external, e.status, e.start_date, e.end_date, e.reason, e.created_at,
             e.invoice_id, i.number as invoice_number, i.status as invoice_status, e.swapped_from_id is not null as swapped_in,
             (select count(*) from club_attendance a join club_session x on x.id = a.session_id
               where x.slot_id = e.slot_id and a.child_id = e.child_id and a.status = 'present') as present,
@@ -55,11 +57,12 @@ export default async function SlotPage({ params, searchParams }: { params: Promi
             (select count(*) from club_enrolment e where e.slot_id = s.id and e.status = 'enrolled') as enrolled
        from club_slot s where s.club_id = $1 and s.term_id = $2 and s.id <> $3 order by s.weekday, s.start_time`, [slot.club_id, slot.term_id, slot.id]);
   const eligible = await q<{ id: number; code: string; name: string; class_name: string }>(
-    `select c.id, c.code, c.name, cy.class_name
-       from child c join child_year cy on cy.child_id = c.id and cy.year_id = $2 and cy.status = 'active' join level l on l.id = cy.level_id
-      where c.entity_id = $1 and l.sort between $3 and $4
+    `select c.id, c.code, c.name, coalesce(cy.class_name, 'not a student') as class_name
+       from child c left join child_year cy on cy.child_id = c.id and cy.year_id = $2 and cy.status = 'active'
+      where c.entity_id = $1 and c.exit_date is null
+        and ((c.external and $3::boolean) or (not c.external and cy.level_id = any($4::int[])))
         and not exists (select 1 from club_enrolment e where e.child_id = c.id and e.slot_id = $5 and e.status in ('enrolled', 'waitlisted'))
-      order by cy.class_name, c.name`, [entity.id, slot.year_id, slot.min_level, slot.max_level, slot.id]);
+      order by c.external, cy.class_name, c.name`, [entity.id, slot.year_id, slot.open_to_external, slot.level_ids ?? [], slot.id]);
   const sessions = await q<Session>(
     `select x.id, x.session_date, x.status, i.name as instructor, x.instructor_present, x.note,
             (select count(*) from club_attendance a where a.session_id = x.id and a.status = 'present') as present,
@@ -70,10 +73,11 @@ export default async function SlotPage({ params, searchParams }: { params: Promi
 
   return (
     <>
-      <p className="small"><Link href={`/clubs?term=${slot.term_id}`}>← Clubs</Link></p>
+      <p className="small"><Link href={`/clubs?term=${slot.term_id}`}>← Timetable</Link> · <Link href={`/clubs/programmes/${slot.club_id}?term=${slot.term_id}`}>{slot.club}: conditions and all days</Link></p>
       <h1>{slot.club} · {WEEKDAYS[slot.weekday]} {slot.start_time}–{slot.end_time}</h1>
       <p className="sub">
-        {slot.term} · {slot.room} · {slot.instructor}{slot.instructor_kind === 'external' ? ' (external)' : ''} · THB {fmt(slot.fee_per_term)} per term
+        {slot.own_from ? `${slot.own_from} to ${slot.own_to}, billed with ${slot.term}` : slot.term} · {slot.room} · {slot.instructor}{slot.instructor_kind === 'external' ? ' (external)' : ''} ·{' '}
+        {slot.fee_basis === 'day' ? `THB ${fmt(slot.day_rate ?? 0)} a day` : slot.fee_basis === 'programme' ? `THB ${fmt(slot.programme_fee ?? 0)} for the programme` : `THB ${fmt(slot.fee_per_term)} per term`}
       </p>
       {msg && <div className="msg">{msg}</div>}
       {err && <div className="err">{err}</div>}
@@ -97,8 +101,8 @@ export default async function SlotPage({ params, searchParams }: { params: Promi
               {members.map((m) => (
                 <tr key={m.id}>
                   <td><Link href={`/children/${m.child_id}`}>{m.name}</Link> <span className="muted small">{m.code}</span> {m.swapped_in && <span className="pill warn">swapped in</span>}</td>
-                  <td>{m.class_name}</td>
-                  <td>{m.start_date}</td>
+                  <td>{m.external ? <span className="pill warn">not a student</span> : m.class_name}</td>
+                  <td>{m.start_date}{m.end_date ? ` to ${m.end_date}` : ''}</td>
                   <td className="num">{m.marked ? `${m.present} of ${m.marked}` : ''}</td>
                   <td>
                     {m.invoice_id
@@ -143,11 +147,11 @@ export default async function SlotPage({ params, searchParams }: { params: Promi
         <form action={clubEnrolAction} className="row" style={{ marginTop: 14 }}>
           <input type="hidden" name="slotId" value={slot.id} />
           <select name="childId" className="pick" defaultValue="" required>
-            <option value="" disabled>Choose a child in an eligible level</option>
+            <option value="" disabled>Choose an eligible child</option>
             {eligible.map((c) => <option key={c.id} value={c.id}>{c.class_name} · {c.name} ({c.code})</option>)}
           </select>
           <button className="btn">{full ? 'Add to waitlist' : 'Enrol'}</button>
-          <span className="muted small">Refused if the child has another club at the same time.</span>
+          <span className="muted small">Refused if the child has another programme at the same time. To book several days at once, use the programme&apos;s page.</span>
         </form>
       </div>
 

@@ -1,10 +1,10 @@
 import Link from 'next/link';
 import { cancelLeaveAction, clockAction, requestLeaveAction } from '../ops-actions';
-import { LATE_AFTER } from '@/lib/attendance';
 import { guard } from '@/lib/auth';
 import { demoToday } from '@/lib/context';
 import { getDb, one, q } from '@/lib/db';
 import { leaveBalances } from '@/lib/hr';
+import { rulesFor } from '@/lib/settings';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,6 +18,7 @@ export default async function Me({ searchParams }: { searchParams: Promise<{ msg
   const me = await one<{ name: string; position: string; code: string }>('select name, position, code from staff where id = $1', [user.staff_id]);
   const day = await one<{ check_in: string | null; check_out: string | null; status: string }>('select check_in, check_out, status from staff_attendance where staff_id = $1 and work_date = $2::date', [user.staff_id, today]);
   const balances = await leaveBalances(await getDb(), user.staff_id, today.slice(0, 4));
+  const lateAfter = (await rulesFor(await getDb(), user.entity_id ?? 1)).lateAfter;
   const requests = await q<{ id: number; type: string; start_date: string; end_date: string; days: number; status: string; reason: string; decided_by: string | null }>(
     `select r.id, t.name as type, r.start_date, r.end_date, r.days::float as days, r.status, r.reason, r.decided_by
        from leave_request r join leave_type t on t.id = r.leave_type_id where r.staff_id = $1 order by r.created_at desc, r.id desc`, [user.staff_id]);
@@ -51,7 +52,7 @@ export default async function Me({ searchParams }: { searchParams: Promise<{ msg
           ) : <span className="pill good">in at {day.check_in}, out at {day.check_out}</span>}
           {teaches.n > 0 && <Link href="/clubs/mine" className="btn ghost">My club sessions</Link>}
         </div>
-        <p className="muted small" style={{ marginBottom: 0 }}>A clock-in after {LATE_AFTER} counts as late. The time is your device&apos;s real time on the demo date.</p>
+        <p className="muted small" style={{ marginBottom: 0 }}>A clock-in after {lateAfter} counts as late. The time is your device&apos;s real time on the demo date.</p>
       </div>
 
       <div className="panel">

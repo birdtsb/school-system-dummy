@@ -28,7 +28,16 @@ export type BillingInput = {
   subsidyAmount: number; // satang per term
   staffChild?: boolean; // a child of a member of staff
   extraDiscounts?: ExtraDiscount[]; // approved entitlements: scholarship, hardship, other
+  rules?: Partial<BillingRules>; // the school's settings; the defaults below apply when left out
+  excludedItemIds?: number[]; // price-list items this child is not charged this term
+  extraCharges?: ExtraCharge[]; // charges added for the child's level or class, or for the child alone
 };
+
+/** The billing settings a school can change (see lib/settings.ts). */
+export type BillingRules = { siblingDiscountPct: number; staffChildDiscountPct: number; prorationRounding: number };
+
+/** A charge on top of the price list. A negative amount is an allowance. Never prorated or discounted. */
+export type ExtraCharge = { description: string; amount: number };
 
 /** An approved discount on tuition: a percentage of it, or a fixed sum per term. */
 export type ExtraDiscount = { label: string; percent?: number | null; amount?: number | null };
@@ -49,6 +58,7 @@ export type Line = {
 export const PRORATION_ROUNDING = 100_00; // nearest THB 100 (spec O3)
 export const SIBLING_DISCOUNT_PCT = 5; // placeholder rule (spec B4)
 export const STAFF_CHILD_DISCOUNT_PCT = 30; // placeholder rule (spec B4)
+const DEFAULTS: BillingRules = { siblingDiscountPct: SIBLING_DISCOUNT_PCT, staffChildDiscountPct: STAFF_CHILD_DISCOUNT_PCT, prorationRounding: PRORATION_ROUNDING };
 
 /** Teaching weeks left in the term for a child starting on `startDate` (spec B3). */
 export function remainingWeeks(termStart: string, termWeeks: number, startDate: string): number {
@@ -60,16 +70,18 @@ export function remainingWeeks(termStart: string, termWeeks: number, startDate: 
 
 export function computeInvoiceLines(input: BillingInput): Line[] {
   const weeks = remainingWeeks(input.termStart, input.termWeeks, input.startDate);
+  const rules = { ...DEFAULTS, ...input.rules };
   const lines: Line[] = [];
 
   for (const item of input.items) {
+    if (input.excludedItemIds?.includes(item.feeItemId)) continue;
     if (item.type === 'optional' && !input.optionalItemIds.includes(item.feeItemId)) continue;
     if (item.type === 'one_off' && !input.firstInvoice) continue;
 
     // B3: only proratable items are prorated; one-off items never are.
     const prorate = item.proratable && item.type !== 'one_off' && weeks < input.termWeeks;
     const gross = prorate
-      ? roundTo((item.amount * weeks) / input.termWeeks, PRORATION_ROUNDING)
+      ? roundTo((item.amount * weeks) / input.termWeeks, rules.prorationRounding)
       : item.amount;
 
     // B4: discounts on tuition. Rule-based ones (sibling, staff child) apply by themselves;
@@ -83,8 +95,8 @@ export function computeInvoiceLines(input: BillingInput): Line[] {
         const take = Math.min(room, Math.max(0, amount));
         if (take > 0) { discount += take; reasons.push(label); }
       };
-      if (input.siblingRank >= 2) add(roundTo((gross * SIBLING_DISCOUNT_PCT) / 100, 100), `Sibling discount ${SIBLING_DISCOUNT_PCT}%`);
-      if (input.staffChild) add(roundTo((gross * STAFF_CHILD_DISCOUNT_PCT) / 100, 100), `Staff child ${STAFF_CHILD_DISCOUNT_PCT}%`);
+      if (input.siblingRank >= 2 && rules.siblingDiscountPct > 0) add(roundTo((gross * rules.siblingDiscountPct) / 100, 100), `Sibling discount ${rules.siblingDiscountPct}%`);
+      if (input.staffChild && rules.staffChildDiscountPct > 0) add(roundTo((gross * rules.staffChildDiscountPct) / 100, 100), `Staff child ${rules.staffChildDiscountPct}%`);
       for (const d of input.extraDiscounts ?? []) {
         if (d.percent) add(roundTo((gross * d.percent) / 100, 100), `${d.label} ${d.percent}%`);
         else if (d.amount) add(d.amount, d.label);
@@ -103,6 +115,15 @@ export function computeInvoiceLines(input: BillingInput): Line[] {
       discount,
       discountReason,
       net: gross - discount,
+    });
+  }
+
+  // Charges set for the level, the class or the child alone: added as they stand.
+  for (const c of input.extraCharges ?? []) {
+    if (!c.amount) continue;
+    lines.push({
+      feeItemId: null, kind: 'fee', description: c.description, unitPrice: c.amount, prorationNum: 1, prorationDen: 1,
+      gross: c.amount, discount: 0, discountReason: null, net: c.amount,
     });
   }
 

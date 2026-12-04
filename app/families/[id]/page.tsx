@@ -1,13 +1,15 @@
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import {
-  applyCreditAction, endDiscountAction, markRefundPaidAction, requestDiscountAction, requestRefundAction, staffChildAction,
+  applyCreditAction, billingNoteAction, endDiscountAction, markRefundPaidAction, requestDiscountAction, requestRefundAction, staffChildAction,
 } from '../../finance-actions';
 import { StatusPill } from '@/components/StatusPill';
+import { pickTab, Tabs } from '@/components/Tabs';
+import { rulesFor } from '@/lib/settings';
 import { guard } from '@/lib/auth';
 import { CHANNEL_LABEL } from '@/lib/collection';
 import { currentEntity, currentYear, demoToday } from '@/lib/context';
-import { one, q } from '@/lib/db';
+import { getDb, one, q } from '@/lib/db';
 import { fmt } from '@/lib/money';
 
 export const dynamic = 'force-dynamic';
@@ -18,10 +20,11 @@ type Credit = { created_on: string | null; amount: number; note: string | null }
 type Ent = { id: number; child: string; kind: string; percent: number | null; amount: number | null; term: string | null; reason: string; status: string };
 type Refund = { id: number; amount: number; reason: string; method: string; status: string; approved_on: string; paid_on: string | null; bank_ref: string | null };
 
-export default async function FamilyAccount({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ msg?: string; err?: string }> }) {
+export default async function FamilyAccount({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ tab?: string; msg?: string; err?: string }> }) {
   const user = await guard('billing');
   const { id } = await params;
-  const { msg, err } = await searchParams;
+  const { msg, err, tab: tabParam } = await searchParams;
+  const tab = pickTab(tabParam, ['invoices', 'credit', 'discounts'] as const);
   const entity = await currentEntity();
   const year = await currentYear();
   const today = await demoToday();
@@ -52,6 +55,10 @@ export default async function FamilyAccount({ params, searchParams }: { params: 
     "select title, requested_by, needs_role from approval_request where family_id = $1 and status = 'pending' order by id", [family.id]);
   const terms = await q<{ id: number; label: string }>("select t.id, y.name || ' ' || t.name as label from term t join academic_year y on y.id = t.year_id order by y.name, t.seq");
 
+  const notes = await q<{ id: number; number: string; issue_date: string; due_date: string; total: number; invoices: number; created_by: string }>(
+    `select b.id, b.number, b.issue_date, b.due_date, b.total, b.created_by, (select count(*) from billing_note_invoice x where x.billing_note_id = b.id) as invoices
+       from billing_note b where b.family_id = $1 order by b.id desc`, [family.id]);
+  const rules = await rulesFor(await getDb(), entity.id);
   const balance = credit.reduce((s, c) => s + c.amount, 0);
   const billed = invoices.reduce((s, i) => s + i.total, 0);
   const by = (pred: (c: string) => boolean) => money.filter((m) => pred(m.channel)).reduce((s, m) => s + m.total, 0);
@@ -80,6 +87,11 @@ export default async function FamilyAccount({ params, searchParams }: { params: 
         <div className="card"><div className="k">Family credit</div><div className="v">{fmt(balance)}</div><div className="n">theirs to use or have refunded</div></div>
       </div>
 
+      <Tabs base={`/families/${family.id}`} current={tab} tabs={[
+        { key: 'invoices', label: 'Invoices and billing notes', count: open.length || null }, { key: 'credit', label: 'Credit and refunds' }, { key: 'discounts', label: 'Children and discounts' },
+      ]} />
+
+      {tab === 'invoices' && (<>
       <div className="panel scroll">
         <h2>Invoices</h2>
         {invoices.length === 0 ? <p className="muted">None yet.</p> : (
@@ -89,7 +101,7 @@ export default async function FamilyAccount({ params, searchParams }: { params: 
               {invoices.map((i) => (
                 <tr key={i.id}>
                   <td><Link href={`/invoices/${i.id}`}>{i.number}</Link></td><td>{i.child}</td>
-                  <td>{i.kind === 'term' ? 'Tuition and fees' : i.kind === 'club' ? 'Clubs' : 'Shop'}</td><td>{i.term}</td>
+                  <td>{i.kind === 'term' ? 'Tuition and fees' : i.kind === 'club' ? 'Programmes' : 'Shop'}</td><td>{i.term}</td>
                   <td className="num">{fmt(i.total)}</td><td className="num">{fmt(i.settled)}</td><td className="num">{fmt(i.total - i.settled)}</td>
                   <td><StatusPill status={i.status} overdue={i.overdue > 0} /> {i.plan && <span className="pill info">plan</span>}</td>
                   <td>
@@ -110,6 +122,39 @@ export default async function FamilyAccount({ params, searchParams }: { params: 
         </p>
       </div>
 
+      <div className="panel scroll">
+        <div className="row" style={{ justifyContent: 'space-between' }}>
+          <h2 style={{ margin: 0 }}>Billing notes</h2>
+          {open.length > 0 && (
+            <form action={billingNoteAction}>
+              <input type="hidden" name="familyId" value={family.id} />
+              <button className="btn small">Issue a billing note for the {open.length} open {open.length === 1 ? 'invoice' : 'invoices'}</button>
+            </form>
+          )}
+        </div>
+        {notes.length === 0 ? <p className="muted">None issued. A billing note puts everything the family still owes on one page.</p> : (
+          <table style={{ marginTop: 10 }}>
+            <thead><tr><th>Note</th><th>Issued</th><th>Pay by</th><th className="num">Invoices</th><th className="num">Total (THB)</th><th>By</th></tr></thead>
+            <tbody>
+              {notes.map((n) => (
+                <tr key={n.id}><td><Link href={`/print/billing-note/${n.id}`}>{n.number}</Link></td><td>{n.issue_date}</td><td>{n.due_date}</td><td className="num">{n.invoices}</td><td className="num">{fmt(n.total)}</td><td className="muted">{n.created_by}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+      {money.length > 0 && (
+        <div className="panel scroll">
+          <h2>How invoices were settled</h2>
+          <table>
+            <thead><tr><th>Channel</th><th className="num">THB</th></tr></thead>
+            <tbody>{money.map((m) => <tr key={m.channel}><td>{CHANNEL_LABEL[m.channel] ?? m.channel}</td><td className="num">{fmt(m.total)}</td></tr>)}</tbody>
+          </table>
+        </div>
+      )}
+      </>)}
+
+      {tab === 'credit' && (
       <div className="grid2">
         <div className="panel scroll">
           <h2>Family credit</h2>
@@ -163,7 +208,10 @@ export default async function FamilyAccount({ params, searchParams }: { params: 
         </div>
       </div>
 
-      <div className="panel scroll" style={{ marginTop: 20 }}>
+      )}
+
+      {tab === 'discounts' && (
+      <div className="panel scroll">
         <h2>Children and discounts</h2>
         <table>
           <thead><tr><th>Child</th><th>Class</th><th>Rule-based discounts</th><th>Staff child</th></tr></thead>
@@ -172,7 +220,7 @@ export default async function FamilyAccount({ params, searchParams }: { params: 
               <tr key={k.id}>
                 <td><Link href={`/children/${k.id}`}>{k.name}</Link> <span className="muted small">{k.code}</span></td><td>{k.class_name ?? 'not enrolled'}</td>
                 <td>
-                  {k.sibling_rank > 1 && <span className="pill good">sibling 5%</span>} {k.staff_child && <span className="pill good">staff child 30%</span>}
+                  {k.sibling_rank > 1 && <span className="pill good">sibling {rules.siblingDiscountPct}%</span>} {k.staff_child && <span className="pill good">staff child {rules.staffChildDiscountPct}%</span>}
                   {k.sibling_rank === 1 && !k.staff_child && <span className="muted">none</span>}
                 </td>
                 <td>
@@ -228,18 +276,10 @@ export default async function FamilyAccount({ params, searchParams }: { params: 
             <label>Reason<input type="text" name="reason" required /></label>
             <div><button className="btn">Send for approval</button></div>
           </form>
-          <p className="muted small">Finance can approve up to 5% of tuition; anything larger, or a fixed sum, goes to a director. If that term&apos;s invoice is already issued, approval produces a credit note.</p>
+          <p className="muted small">Finance can approve up to {rules.financeDiscountPct}% of tuition; anything larger, or a fixed sum, goes to a director. If that term&apos;s invoice is already issued, approval produces a credit note.</p>
         </details>
       </div>
 
-      {money.length > 0 && (
-        <div className="panel scroll">
-          <h2>How invoices were settled</h2>
-          <table>
-            <thead><tr><th>Channel</th><th className="num">THB</th></tr></thead>
-            <tbody>{money.map((m) => <tr key={m.channel}><td>{CHANNEL_LABEL[m.channel] ?? m.channel}</td><td className="num">{fmt(m.total)}</td></tr>)}</tbody>
-          </table>
-        </div>
       )}
     </>
   );

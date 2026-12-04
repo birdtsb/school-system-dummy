@@ -54,26 +54,113 @@ The app now opens on a sign-in page. Every dummy account uses the password
 | --- | --- | --- |
 | `owner` | Owner | Every app, both schools, and the two-school Overview |
 | `director.a`, `director.b` | School director | Every app, own school |
-| `admin.a`, `admin.b` | School administrator | Admissions, students, roll call, clubs, stock, roster, calendar, purchase requests |
-| `finance.a` | Finance officer | Billing, family accounts, approvals at finance level, purchasing and petty cash, stock, clubs, payroll input |
+| `admin.a`, `admin.b` | School administrator | Admissions, students, roll call, health and incidents, programmes, stock, roster, calendar, purchase requests, terms and holidays in Settings |
+| `finance.a` | Finance officer | Bill setup and issue, invoices, family accounts, approvals at finance level, purchasing and petty cash, stock, programmes, payroll input. No health records |
 | `hr.a` | HR and payroll | HR, attendance, payroll input, roster |
-| `teacher.a`, `teacher.b` | Homeroom teacher | Own class register, own club sessions, own leave and roster, calendar, own purchase requests |
+| `teacher.a`, `teacher.b` | Homeroom teacher | Own class register, health and incidents for own class, own sessions, own leave and roster, calendar, own purchase requests |
 | `coach` | External club instructor | Own club sessions only |
 | `parent` | Parent | Own children and invoices, and the calendar for their children |
 
-After signing in, the home screen shows the apps that role can use. Access is
+After signing in, the apps that role can use are grouped in a menu down the
+left side (one scrolling row on a phone) and on the home screen. Crowded
+screens are split into tabs, and long forms into numbered sections. Access is
 checked on every page and every action, not only hidden from the menu.
 
 **Updating from an earlier copy:** the database upgrades itself on start, but
-the sample calendar, duties, petty cash and purchase requests are only loaded
-by a reset. Sign in as `owner` / `demo1234`, open Demo walkthrough, and press
+the sample calendar, duties, petty cash, purchase requests, care and holiday
+programmes, health records and school details are only loaded by a reset. Sign in as `owner` / `demo1234`, open Demo walkthrough, and press
 "Reset all dummy data" to load the full sample set.
 
 ## What to click
 
+**Settings, driven by properties**
+
+1. As `owner`, open **Settings**. Five tabs: school details (printed on every
+   document), terms and holidays, rules, approval limits, documents.
+2. Each rule is a *property*: a name, a group, a kind (THB, %, days, time,
+   text), a default, whether each school has its own value, and who may change
+   it. The screen is drawn from that list in `lib/settings.ts`; adding a rule
+   there adds it to the screen.
+3. Change "Sibling discount" to 10 and save. The next invoice run uses 10%.
+   Invoices already issued never change. Every change is in the audit log with
+   the old and new value.
+4. As `director.a`, the approval limits are visible but locked: only the owner
+   changes who may approve what.
+
+**Bill setup by level and class, bundle issuing, one child's own bill**
+
+1. As `finance.a`, open **Bill setup and issue**.
+2. **1. Prices by level**: one grid, fee items down, levels across. Add an item
+   to the list at the bottom.
+3. **2. Extra charges**: a charge for a whole level or one class on top of the
+   price list (the sample has a nap set for Nursery and a graduation gown for
+   K3/1). A minus amount is an allowance.
+4. **3. Preview and issue**: every class with how many children are still to
+   bill and the total. Untick a class to hold it back, then issue. Each press
+   is a bundle that can be listed and printed in one go.
+5. Open a child from the preview to set that child's own bill: leave a
+   price-list item off (with a reason), switch an optional item on, add a charge
+   for that child only. The preview shows the result before anything is issued.
+
+**Receipts and printed documents**
+
+1. Every settlement of an invoice produces a receipt, including family credit
+   used on an invoice (that receipt says no new money was received). The
+   invoice list shows the receipt beside each invoice and a check at the top.
+2. Open an invoice and choose "Print invoice (PDF)", or click a receipt number.
+   Each is an A4 page with the school's details, a Thai and English title, the
+   amount in Thai words, and the terms from Settings. Use the browser's print
+   dialog to save it as PDF.
+3. Family account: "Issue a billing note" gathers every open invoice of the
+   family on one page.
+4. Documents: invoice (INV), receipt (RV), billing note (BL), goods received
+   note (GRN), credit note (CN). The prefixes are settings.
+
+**Shop: any number of lines, and goods received**
+
+1. **Shop and stock, Sell**: "Add a line" for as many items as needed, plus
+   lines for things that are not stock, on one invoice.
+2. **Goods received**: record a delivery with supplier, their reference, an
+   optional purchase request, and a line per item with quantity and unit cost.
+   It adds to stock and opens the note to print and sign.
+
+**Programmes: clubs, after-school care, holiday daycare, camps**
+
+1. As `admin.a`, open **Clubs and programmes, Programmes and set-up**.
+2. "Set up a programme" asks for the conditions once: kind, levels allowed in,
+   days of the week, time, room, who runs it, children per slot, and how it is
+   charged. The system creates a slot per day and every dated session.
+3. A double-booked room or person does not stop the set-up; it is listed as a
+   clash. On the programme's page, change the day, time or room of a slot. A
+   new day moves the sessions still to be held.
+4. "Book a child" books several days at once. Three ways of charging:
+   per weekly slot per term (clubs, after-school care), per day booked (holiday
+   daycare, with a first and last day), or one fee for the programme (camps).
+5. **Children who are not students** can be registered for holiday daycare and
+   camps. They get a family account and invoices, but no class or register.
+6. On a session: add a drop-in day at the programme's day rate, or move the
+   session to another date.
+7. After-school care and holiday daycare wrap around a club or a camp, so a
+   child can be in both at the same time.
+
+**Health and incidents**
+
+1. As `teacher.a`, open **Health and incidents**: open incidents, a form to
+   report one, the allergy and condition list for the class, and height and
+   weight for the whole class in one table.
+2. An incident stays open until the parent has been told and the office closes
+   it. One that needed a doctor or a hospital is closed by a director.
+3. A child's record has a **Health and incidents** tab: what staff must know
+   (shown as a red strip at the top of the record), care and cover, a health
+   log, and incidents. The office edits the profile; the teacher reads it and
+   adds to the log.
+4. Finance and HR cannot open any of this. A teacher sees only their own
+   classes. The audit log records that a health record changed, not its
+   content.
+
 **Money after the invoice: credit notes, counter payments, family credit, discounts, instalments**
 
-Issue Term 1 invoices on the dashboard first.
+Issue Term 1 invoices first, under Bill setup and issue or on the dashboard.
 
 1. **Counter payment.** As `finance.a`, open an invoice and record cash or a
    card payment. A card payment needs the slip number. The receipt is issued
@@ -243,7 +330,11 @@ Issue Term 1 invoices on the dashboard first.
 | Part | Status |
 | --- | --- |
 | Data model (`db/schema.sql`) | Real design, a subset of spec section 6. Plain PostgreSQL, loads into Supabase as is |
-| Billing rules (`lib/billing.ts`) | Real structure, placeholder numbers: 5% sibling discount, THB 100 proration rounding, THB 7,500 subsidy |
+| Settings (`lib/settings.ts`) | Real structure: every rule is a typed property read through one function. The default values are placeholders for the school to confirm |
+| Billing rules (`lib/billing.ts`) | Real structure, placeholder defaults now editable in Settings: 5% sibling discount, THB 100 proration rounding. Subsidy and prices are edited in Bill setup |
+| Bill setup and bundles (`lib/billing-setup.ts`) | Working flow. Extra charges are flat amounts, not prorated or discounted. A bundle cannot be cancelled as a whole; each invoice is corrected by credit note |
+| Printed documents (`app/print`, `lib/documents.ts`, `lib/bahttext.ts`) | Working A4 pages saved as PDF through the browser's print dialog. No file is generated or stored on the server, so nothing can be sent by LINE yet. Layout and wording are placeholders, and no document has been checked by the school's accountant |
+| Receipts | One per settlement. A receipt for family credit used is marked as "no new money". Whether the school wants that second document, or one receipt at the time the money arrived, is the accountant's decision |
 | QR code (`lib/thaiqr.ts`) | Follows the Thai QR bill-payment layout. Biller ID and reference format are dummies until BBL confirms them. Not tested against a banking app |
 | Bank files (`simulateBankDay` in `lib/collection.ts`) | Invented. The importer takes rows, so BBL's real report format only needs a parser in front of it |
 | Matching, receipts, family credit, month-end control | Working logic per spec sections 7 and 8 |
@@ -254,13 +345,14 @@ Issue Term 1 invoices on the dashboard first.
 | Calendar (`lib/calendar.ts`) | Working flow. Sample holidays are illustrative, not the official list. No recurring events, no sync to a phone calendar, no LINE reminder |
 | Purchasing and petty cash (`lib/purchasing.ts`) | Working flow. Placeholder: THB 1,000 petty cash limit without a request. No supplier list, no purchase order document, no goods-received step, no link to stock |
 | Roster (`lib/roster.ts`) | Working flow for class staffing by year, duties by term and day cover. No specialist-teacher timetable by period, no automatic choice of cover |
+| Health and incidents (`lib/wellbeing.ts`) | Working flow. This is sensitive personal data under the PDPA: the real system needs recorded consent, row-level security and a retention rule before any real record goes in. Categories and severity levels are placeholders |
 | Overview and audit log | Working screens over the same data. The audit log records actions taken on screen; it is not yet protected against deletion at the database level |
 | Login and roles (`lib/auth.ts`, `lib/apps.ts`, `lib/access.ts`) | Dummy-grade. Real passwords are hashed and every page and action checks access, but accounts share one password, there is no two-factor login, no LINE Login, and no database row-level security |
 | Portfolio, letters, exit (`lib/students.ts`) | Working flow. Letter wording is a placeholder in English only; the school supplies its own text and a Thai version |
 | Roll call and staff attendance (`lib/attendance.ts`) | Working flow. Placeholder rule: late after 08:00. No register on a day the calendar marks as closed |
 | HR (`lib/hr.ts`, `lib/hr-rules.ts`) | Working flow. Placeholder rules: leave allowances, one thirtieth of base per unpaid day. No tax or contribution is calculated |
-| Shop and stock (`lib/stock.ts`) | Working flow. Prices and items are invented; VAT on goods is not handled |
-| Clubs (`lib/clubs.ts`, `lib/club-rules.ts`) | Working flow. Placeholder rules: pro rata by sessions left rounded to THB 100, swaps only within the same club, no refund on withdrawal. Sessions are not created on days the calendar marks as closed |
+| Shop and stock (`lib/stock.ts`) | Working flow with goods received notes and unit cost. Prices and items are invented; VAT on goods is not handled; stock is not valued for the accounts |
+| Programmes (`lib/clubs.ts`, `lib/programmes.ts`, `lib/club-rules.ts`) | Working flow for clubs, after-school care, holiday daycare and camps. Day-rate bookings have no waitlist and one booking per child per weekday. A holiday programme is billed with the term chosen at set-up. Placeholder rules: pro rata by sessions left rounded to THB 100, swaps only within the same club, no refund on withdrawal. Sessions are not created on days the calendar marks as closed |
 | CRM (`lib/crm.ts`) | Working flow. Placeholder lists: priorities, sources, lost reasons. Competitor names in the sample data are invented |
 | Class moves and progression (`lib/enrolment.ts`) | Working flow. Placeholder rules: move up one level into the same room number; next year's prices are copied unchanged |
 | Registration and placement (`lib/registration.ts`, `lib/placement.ts`) | Working flow. Placeholder rules: level by age on 16 May, consent wording, sibling link by student code where the real system uses the parent's LINE login |
@@ -269,20 +361,22 @@ Issue Term 1 invoices on the dashboard first.
 ## Not built yet
 
 Real login security (two-factor, LINE Login, row-level security), LINE messaging
-and reminders, PDF documents (invoice, receipt, credit note, letters), Thai
-interface text and Thai letters, photos and document upload, withdrawal
-mid-year with its refund rule, undoing a progression decision, a price-list
-editor, accounting export, editing a lead's family details, a public enquiry
-form, automatic deletion of old lost leads, parent sign-up for clubs on LINE,
-refunds or credits for cancelled club sessions, adding clubs and instructors on
-screen, a recorded instructor pay run, a period-by-period timetable for
-specialist teachers, supplier records and purchase orders, withholding tax on
-purchases, VAT on goods, OPEC reports.
+and reminders, PDF files generated and stored by the server, Thai interface
+text and Thai letters, photos and document upload, withdrawal mid-year with its
+refund rule, undoing a progression decision, accounting export, editing a
+lead's family details, a public enquiry form, automatic deletion of old lost
+leads, parent sign-up for programmes on LINE, refunds or credits for cancelled
+sessions, adding instructors on screen, a recorded instructor pay run, a
+period-by-period timetable for specialist teachers, supplier records and
+purchase orders, withholding tax on purchases, VAT on goods, OPEC reports,
+consent records for health data, growth charts against a standard, cancelling
+a whole billing bundle, user accounts managed on screen.
 
 ## Layout
 
 - `db/` schema, migrations and seed data
-- `lib/` billing rules, QR payload, collection and matching, approvals and finance, calendar, purchasing, roster, clubs, CRM, registration and placement, class moves and progression, HR, stock, database access
+- `lib/` settings as properties, billing rules and bill setup, QR payload, collection and matching, approvals and finance, documents and Thai amount in words, calendar, purchasing, roster, programmes, health and incidents, CRM, registration and placement, class moves and progression, HR, stock, database access
+- `components/` the side menu, tabs, line-item rows, and the document sheet
 - `app/` screens (Next.js)
-- `tests/` unit tests for the billing rules, discounts, approval thresholds, instalment splits, the QR payload, level-by-age, progression, CRM, club and HR rules
+- `tests/` unit tests for the billing rules, settings, discounts, extra charges, approval thresholds, instalment splits, Thai amount in words, the QR payload, level-by-age, progression, CRM, club and HR rules
 - `docs/` screenshots of a full run

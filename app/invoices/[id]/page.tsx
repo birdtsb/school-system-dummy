@@ -12,17 +12,18 @@ import { getDb, one, q } from '@/lib/db';
 import { amountToAsk, planSchedule } from '@/lib/finance';
 import { addMonths } from '@/lib/finance-rules';
 import { fmt } from '@/lib/money';
+import { rulesFor } from '@/lib/settings';
 import { billPaymentPayload } from '@/lib/thaiqr';
 
 export const dynamic = 'force-dynamic';
 
 type Inv = {
   id: number; number: string; issue_date: string; due_date: string; status: string; ref1: string; ref2: string; total: number; family_id: number; kind: string;
-  child: string; child_code: string; class: string; family: string; term: string;
+  child: string; child_code: string; class: string | null; family: string; term: string;
 };
 type LineRow = { id: number; description: string; unit_price: number; gross: number; discount: number; discount_reason: string | null; net: number; kind: string; credited: number };
-type PayRow = { paid_at: string; channel: string; amount: number; allocated: number; receipt: string | null; bank_ref: string | null; reference: string | null; recorded_by: string | null };
-type Cn = { number: string; issue_date: string; reason: string; total: number };
+type PayRow = { paid_at: string; channel: string; amount: number; allocated: number; receipt: string | null; receipt_id: number | null; bank_ref: string | null; reference: string | null; recorded_by: string | null };
+type Cn = { id: number; number: string; issue_date: string; reason: string; total: number };
 
 export default async function InvoicePage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ msg?: string; err?: string }> }) {
   const user = await guard('invoice_view');
@@ -37,7 +38,7 @@ export default async function InvoicePage({ params, searchParams }: { params: Pr
        join family f on f.id = i.family_id
        join term t on t.id = i.term_id
        join academic_year y on y.id = t.year_id
-       join child_year cy on cy.child_id = c.id and cy.year_id = t.year_id
+       left join child_year cy on cy.child_id = c.id and cy.year_id = t.year_id
       where i.id = $1 and i.entity_id = $2`, [Number(id), entity.id]);
   if (!inv) notFound();
   if (user.role === 'parent' && inv.family_id !== user.family_id) notFound();
@@ -46,12 +47,12 @@ export default async function InvoicePage({ params, searchParams }: { params: Pr
     `select l.*, coalesce((select sum(c.amount) from credit_note_line c where c.invoice_line_id = l.id), 0)::bigint as credited
        from invoice_line l where l.invoice_id = $1 order by l.id`, [inv.id]);
   const pays = await q<PayRow>(
-    `select p.paid_at, p.channel, p.amount, a.amount as allocated, r.number as receipt, p.bank_ref, p.reference, p.recorded_by
+    `select p.paid_at, p.channel, p.amount, a.amount as allocated, r.number as receipt, r.id as receipt_id, p.bank_ref, p.reference, p.recorded_by
        from payment_allocation a
        join payment p on p.id = a.payment_id
        left join receipt r on r.payment_id = p.id
       where a.invoice_id = $1 order by p.id`, [inv.id]);
-  const notes = await q<Cn>('select number, issue_date, reason, total from credit_note where invoice_id = $1 order by id', [inv.id]);
+  const notes = await q<Cn>('select id, number, issue_date, reason, total from credit_note where invoice_id = $1 order by id', [inv.id]);
   const waiting = await q<{ title: string; requested_by: string }>(
     "select title, requested_by from approval_request where invoice_id = $1 and status = 'pending' order by id", [inv.id]);
   const plan = await planSchedule(await getDb(), inv.id, today);
@@ -68,12 +69,14 @@ export default async function InvoicePage({ params, searchParams }: { params: Pr
   const payload = ask > 0 ? billPaymentPayload({ billerId: entity.biller_id, ref1: inv.ref1, ref2: inv.ref2, amountSatang: ask }) : null;
   const svg = payload ? await QRCode.toString(payload, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }) : null;
   const staff = can(user.role, 'billing');
+  const rules = await rulesFor(await getDb(), entity.id);
 
   return (
     <>
       <p className="small noprint">
         <Link href={user.role === 'parent' ? '/my' : '/invoices'}>← {user.role === 'parent' ? 'My family' : 'All invoices'}</Link>
         {staff && <> · <Link href={`/families/${inv.family_id}`}>Family account</Link></>}
+        {' '}· <Link href={`/print/invoice/${inv.id}`}>Print invoice (PDF)</Link>
       </p>
       {msg && <div className="msg">{msg}</div>}
       {err && <div className="err">{err}</div>}
@@ -82,10 +85,10 @@ export default async function InvoicePage({ params, searchParams }: { params: Pr
       <div className="panel">
         <div className="invoice-head">
           <div>
-            <h1>Invoice {inv.number} {inv.kind !== 'term' && <span className="pill warn">{inv.kind === 'club' ? 'clubs' : 'shop'}</span>}</h1>
+            <h1>Invoice {inv.number} {inv.kind !== 'term' && <span className="pill warn">{inv.kind === 'club' ? 'programmes' : 'shop'}</span>}</h1>
             <p className="sub">{entity.name_en} · {entity.name_th} · Tax ID {entity.tax_id}</p>
             <dl className="kv">
-              <dt>Child</dt><dd>{inv.child} ({inv.child_code}) · {inv.class}</dd>
+              <dt>Child</dt><dd>{inv.child} ({inv.child_code}) · {inv.class ?? 'not a student'}</dd>
               <dt>Family</dt><dd>{inv.family}</dd>
               <dt>Term</dt><dd>{inv.term}</dd>
               <dt>Issued</dt><dd>{inv.issue_date}</dd>
@@ -139,7 +142,7 @@ export default async function InvoicePage({ params, searchParams }: { params: Pr
           <h2>Credit notes</h2>
           <table>
             <thead><tr><th>Number</th><th>Issued</th><th>Reason</th><th className="num">Amount (THB)</th></tr></thead>
-            <tbody>{notes.map((n) => <tr key={n.number}><td>{n.number}</td><td>{n.issue_date}</td><td className="muted">{n.reason}</td><td className="num">{fmt(n.total)}</td></tr>)}</tbody>
+            <tbody>{notes.map((n) => <tr key={n.number}><td>{staff ? <Link href={`/print/credit-note/${n.id}`}>{n.number}</Link> : n.number}</td><td>{n.issue_date}</td><td className="muted">{n.reason}</td><td className="num">{fmt(n.total)}</td></tr>)}</tbody>
           </table>
         </div>
       )}
@@ -173,7 +176,7 @@ export default async function InvoicePage({ params, searchParams }: { params: Pr
                   <td>{p.channel === 'credit_note' || p.channel === 'family_credit' ? p.paid_at.slice(0, 10) : p.paid_at.slice(0, 16)}</td>
                   <td>{CHANNEL_LABEL[p.channel] ?? p.channel}{p.recorded_by && <span className="muted small"> · {p.recorded_by}</span>}</td>
                   <td className="muted small">{p.bank_ref ?? p.reference ?? ''}</td>
-                  <td>{p.receipt ?? <span className="muted">no money received</span>}</td>
+                  <td>{p.receipt_id ? <Link href={`/print/receipt/${p.receipt_id}`}>{p.receipt}</Link> : <span className="muted">credit note, no receipt</span>}</td>
                   <td className="num">{fmt(p.amount)}</td>
                   <td className="num">{fmt(p.allocated)}</td>
                 </tr>
@@ -207,7 +210,7 @@ export default async function InvoicePage({ params, searchParams }: { params: Pr
               <form action={requestPlanAction}>
                 <input type="hidden" name="invoiceId" value={inv.id} />
                 <div className="row" style={{ marginBottom: 8 }}>
-                  <select name="count" className="pick" defaultValue="3">{[2, 3, 4, 5, 6].map((n) => <option key={n} value={n}>{n} monthly instalments</option>)}</select>
+                  <select name="count" className="pick" defaultValue={Math.min(3, rules.maxInstalments)}>{Array.from({ length: rules.maxInstalments - 1 }, (_, k) => k + 2).map((n) => <option key={n} value={n}>{n} monthly instalments</option>)}</select>
                   <input type="date" name="firstDue" className="date" defaultValue={inv.due_date > today ? inv.due_date : addMonths(today, 0)} required title="First instalment due" />
                 </div>
                 <div className="row">

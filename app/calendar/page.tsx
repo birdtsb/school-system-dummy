@@ -91,24 +91,32 @@ export default async function Calendar({ searchParams }: { searchParams: Promise
       {canEdit && (
         <div className="panel">
           <h2>Add to the calendar</h2>
-          <form action={createEventAction} className="form">
-            <div className="fields">
-              <label>Title<input type="text" name="title" required /></label>
-              <label>Type<select name="kind"><option value="event">Event</option><option value="meeting">Meeting</option><option value="holiday">Holiday</option><option value="deadline">Deadline</option></select></label>
-              <label>For
-                <select name="audience">
-                  <option value="school">Whole school</option>
-                  <option value="staff">Staff only</option>
-                  <optgroup label="One level">{levels.map((l) => <option key={l.id} value={`level:${l.id}`}>{l.name}</option>)}</optgroup>
-                  <optgroup label="One class">{classes.map((c) => <option key={c.id} value={`class:${c.id}`}>{c.name}</option>)}</optgroup>
-                </select>
-              </label>
-              <label>First day<input type="date" name="startDate" defaultValue={month === today.slice(0, 7) ? today : first} required /></label>
-              <label>Last day (if more than one)<input type="date" name="endDate" /></label>
-              <label>Start time (optional)<input type="text" name="startTime" placeholder="09:00" /></label>
-            </div>
-            <label>Details<input type="text" name="detail" /></label>
-            <label className="check"><input type="checkbox" name="closesSchool" /><span>The school is closed: no register, no club sessions, and the day is not counted as leave</span></label>
+          <form action={createEventAction} className="form wide">
+            <fieldset>
+              <legend>1. What and for whom</legend>
+              <div className="fields">
+                <label>Title<input type="text" name="title" required /></label>
+                <label>Type<select name="kind"><option value="event">Event</option><option value="meeting">Meeting</option><option value="holiday">Holiday</option><option value="deadline">Deadline</option></select></label>
+                <label>For
+                  <select name="audience">
+                    <option value="school">Whole school</option>
+                    <option value="staff">Staff only</option>
+                    <optgroup label="One level">{levels.map((l) => <option key={l.id} value={`level:${l.id}`}>{l.name}</option>)}</optgroup>
+                    <optgroup label="One class">{classes.map((c) => <option key={c.id} value={`class:${c.id}`}>{c.name}</option>)}</optgroup>
+                  </select>
+                </label>
+              </div>
+              <label style={{ marginTop: 12 }}>Details<input type="text" name="detail" /></label>
+            </fieldset>
+            <fieldset>
+              <legend>2. When</legend>
+              <div className="fields">
+                <label>First day<input type="date" name="startDate" defaultValue={month === today.slice(0, 7) ? today : first} required /></label>
+                <label>Last day (if more than one)<input type="date" name="endDate" /></label>
+                <label>Start time (optional)<input type="text" name="startTime" placeholder="09:00" /></label>
+              </div>
+              <label className="check"><input type="checkbox" name="closesSchool" /><span>The school is closed: no register, no programme sessions, and the day is not counted as leave</span></label>
+            </fieldset>
             <div><button className="btn">Add</button></div>
           </form>
         </div>

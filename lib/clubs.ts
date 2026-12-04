@@ -1,33 +1,47 @@
-// After-school clubs: scheduling, enrolment with waitlist, swaps, attendance, club invoices.
+// Programmes outside the classroom: clubs, after-school care, holiday daycare and camps.
+// They share one structure: a programme has time slots, a slot has dated sessions, children
+// are enrolled in slots, attendance is taken per session, and fees go through the one invoice engine.
 
 import { closedDates } from './calendar';
 import { clubFee, overlaps, sessionDates } from './club-rules';
-import { applyFamilyCredit, log, nextNumber } from './collection';
+import { applyFamilyCredit, log, newInvoiceNumber } from './collection';
 import { getDb, type Queryable } from './db';
-import { addDays } from './money';
+import { addDays, fmt } from './money';
+import { rulesFor } from './settings';
 
-type Slot = {
-  id: number; club_id: number; club_name: string; term_id: number; year_id: number; term_start: string; term_end: string;
+export const KINDS: Record<string, string> = { club: 'Club', after_school: 'After-school care', holiday_care: 'Holiday daycare', camp: 'Camp' };
+export const CARE_KINDS = ['after_school', 'holiday_care'];
+export const FEE_BASIS: Record<string, string> = { slot_term: 'per weekly slot, per term', day: 'per day booked', programme: 'one fee for the whole programme' };
+
+export type Slot = {
+  id: number; club_id: number; club_name: string; kind: string; term_id: number; year_id: number; from_date: string; to_date: string;
   weekday: number; start_time: string; end_time: string; room: string; instructor_id: number; capacity: number; fee_per_term: number;
-  min_level: number; max_level: number; enrolled: number;
+  level_ids: number[]; open_to_external: boolean; fee_basis: string; day_rate: number | null; programme_fee: number | null; enrolled: number;
 };
 
-const SLOT_SQL = `
-  select s.*, c.name as club_name, c.min_level, c.max_level, t.year_id, t.start_date as term_start, t.end_date as term_end,
+// A slot runs over the term's dates unless it has dates of its own (holiday programmes).
+export const SLOT_SQL = `
+  select s.id, s.entity_id, s.club_id, s.term_id, s.weekday, s.start_time, s.end_time, s.room, s.instructor_id, s.capacity, s.fee_per_term,
+         c.name as club_name, c.kind, c.level_ids, c.open_to_external, c.fee_basis, c.day_rate, c.programme_fee, t.year_id,
+         coalesce(s.start_date, t.start_date) as from_date, coalesce(s.end_date, t.end_date) as to_date,
          (select count(*) from club_enrolment e where e.slot_id = s.id and e.status = 'enrolled') as enrolled
     from club_slot s join club c on c.id = s.club_id join term t on t.id = s.term_id`;
 
-async function slotById(tx: Queryable, entityId: number, slotId: number): Promise<Slot | undefined> {
+export async function slotById(tx: Queryable, entityId: number, slotId: number): Promise<Slot | undefined> {
   return (await tx.query<Slot>(`${SLOT_SQL} where s.id = $1 and s.entity_id = $2`, [slotId, entityId])).rows[0];
 }
 
-/** Another club the child is enrolled in at an overlapping time on the same weekday of the same term. */
-async function childClash(tx: Queryable, childId: number, slot: Slot, ignoreSlotId: number | null): Promise<string | null> {
+/** Another club, camp or daycare the child attends at an overlapping time on the same weekday, in dates that overlap. */
+async function childClash(tx: Queryable, childId: number, slot: Slot, ignoreSlotId: number | null, from: string = slot.from_date, to: string = slot.to_date): Promise<string | null> {
+  // Care is supervision that wraps around a club or a camp, so it never clashes with one.
+  if (CARE_KINDS.includes(slot.kind)) return null;
   const others = (await tx.query<{ club_name: string; start_time: string; end_time: string; id: number }>(
     `select s.id, c.name as club_name, s.start_time, s.end_time
-       from club_enrolment e join club_slot s on s.id = e.slot_id join club c on c.id = s.club_id
-      where e.child_id = $1 and e.status = 'enrolled' and s.term_id = $2 and s.weekday = $3 and s.id <> $4`,
-    [childId, slot.term_id, slot.weekday, slot.id])).rows;
+       from club_enrolment e join club_slot s on s.id = e.slot_id join club c on c.id = s.club_id join term t on t.id = s.term_id
+      where e.child_id = $1 and e.status = 'enrolled' and s.weekday = $2 and s.id <> $3 and c.kind not in ('after_school', 'holiday_care')
+        and greatest(e.start_date, coalesce(s.start_date, t.start_date)) <= $5::date
+        and coalesce(e.end_date, s.end_date, t.end_date) >= $4::date`,
+    [childId, slot.weekday, slot.id, from, to])).rows;
   const hit = others.find((o) => o.id !== ignoreSlotId && overlaps(o.start_time, o.end_time, slot.start_time, slot.end_time));
   return hit ? `Timetable clash with ${hit.club_name} (${hit.start_time} to ${hit.end_time}).` : null;
 }
@@ -37,40 +51,69 @@ async function childClash(tx: Queryable, childId: number, slot: Slot, ignoreSlot
 export type SlotInput = {
   clubId: number; termId: number; weekday: number; startTime: string; endTime: string;
   room: string; instructorId: number; capacity: number; feePerTerm: number;
+  startDate?: string | null; endDate?: string | null; // own dates, for a holiday programme
 };
 
-/** Create a time slot and its dated sessions. Refuses a double-booked instructor or room. */
+const isTime = (v: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+
+/** Who or what a slot would double-book: the same instructor or the same room, same weekday, overlapping time and dates. */
+export async function slotConflict(tx: Queryable, entityId: number, a: { termId: number; weekday: number; startTime: string; endTime: string; room: string; instructorId: number; from: string; to: string }, ignoreSlotId: number | null): Promise<string | null> {
+  const sameDay = (await tx.query<{ id: number; club_name: string; start_time: string; end_time: string; room: string; instructor_id: number; instructor: string }>(
+    `select s.id, c.name as club_name, s.start_time, s.end_time, s.room, s.instructor_id, i.name as instructor
+       from club_slot s join club c on c.id = s.club_id join term t on t.id = s.term_id join instructor i on i.id = s.instructor_id
+      where s.entity_id = $1 and s.weekday = $2 and c.active
+        and coalesce(s.start_date, t.start_date) <= $4::date and coalesce(s.end_date, t.end_date) >= $3::date`, [entityId, a.weekday, a.from, a.to])).rows;
+  for (const o of sameDay) {
+    if (o.id === ignoreSlotId || !overlaps(o.start_time, o.end_time, a.startTime, a.endTime)) continue;
+    if (o.instructor_id === a.instructorId) return `${o.instructor} already runs ${o.club_name} from ${o.start_time} to ${o.end_time} that day.`;
+    if (o.room.toLowerCase() === a.room.trim().toLowerCase()) return `${o.room} is already used by ${o.club_name} from ${o.start_time} to ${o.end_time} that day.`;
+  }
+  return null;
+}
+
+/** Create the dated sessions of a slot from a date onwards, leaving out days the school is closed and dates that already exist. */
+export async function createSessions(tx: Queryable, entityId: number, slotId: number, weekday: number, from: string, to: string, instructorId: number): Promise<number> {
+  const closed = await closedDates(tx, entityId, from, to);
+  let n = 0;
+  for (const date of sessionDates(from, to, weekday).filter((d) => !closed.has(d))) {
+    const r = await tx.query<{ id: number }>(
+      'insert into club_session (entity_id, slot_id, session_date, instructor_id) values ($1, $2, $3, $4) on conflict (slot_id, session_date) do nothing returning id', [entityId, slotId, date, instructorId]);
+    n += r.rows.length;
+  }
+  return n;
+}
+
+/**
+ * Add a time slot and its dated sessions. A double-booked instructor or room is refused, unless
+ * allowClash is set: then the slot is created and the clash is returned as a warning to sort out later.
+ */
+export async function insertSlot(tx: Queryable, entityId: number, a: SlotInput, allowClash: boolean): Promise<{ error?: string; warning?: string; slotId?: number }> {
+  if (!(a.weekday >= 1 && a.weekday <= 5)) return { error: 'Choose a weekday.' };
+  if (!isTime(a.startTime) || !isTime(a.endTime) || a.startTime >= a.endTime) return { error: 'The end time must be after the start time, as HH:MM.' };
+  if (!a.room.trim()) return { error: 'A room is required.' };
+  if (!(a.capacity > 0)) return { error: 'The number of children per slot must be at least 1.' };
+  const term = (await tx.query<{ start_date: string; end_date: string }>('select start_date, end_date from term where id = $1', [a.termId])).rows[0];
+  const club = (await tx.query<{ name: string }>('select name from club where id = $1 and entity_id = $2', [a.clubId, entityId])).rows[0];
+  const inst = (await tx.query<{ name: string }>('select name from instructor where id = $1 and entity_id = $2', [a.instructorId, entityId])).rows[0];
+  if (!term || !club || !inst) return { error: 'Choose a programme, a term and who runs it.' };
+  const from = a.startDate || term.start_date;
+  const to = a.endDate || term.end_date;
+  if (to < from) return { error: 'The last day is before the first day.' };
+  const conflict = await slotConflict(tx, entityId, { ...a, from, to }, null);
+  if (conflict && !allowClash) return { error: conflict };
+  const slotId = (await tx.query<{ id: number }>(
+    `insert into club_slot (entity_id, club_id, term_id, weekday, start_time, end_time, room, instructor_id, capacity, fee_per_term, start_date, end_date)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id`,
+    [entityId, a.clubId, a.termId, a.weekday, a.startTime, a.endTime, a.room.trim(), a.instructorId, a.capacity, a.feePerTerm, a.startDate || null, a.endDate || null])).rows[0].id;
+  await createSessions(tx, entityId, slotId, a.weekday, from, to, a.instructorId);
+  await log(tx, 'club_slot_created', `${club.name} slot ${slotId}`, '', entityId);
+  return { slotId, warning: conflict ?? undefined };
+}
+
+/** Add one time slot to an existing programme. Refuses a double-booked instructor or room. */
 export async function createSlot(entityId: number, a: SlotInput): Promise<string | null> {
-  if (!(a.weekday >= 1 && a.weekday <= 5)) return 'Choose a weekday.';
-  if (!/^\d{2}:\d{2}$/.test(a.startTime) || !/^\d{2}:\d{2}$/.test(a.endTime) || a.startTime >= a.endTime) return 'The end time must be after the start time.';
-  if (!a.room.trim()) return 'A room is required.';
-  if (!(a.capacity > 0)) return 'The number of students per slot must be at least 1.';
   const db = await getDb();
-  return db.transaction(async (tx) => {
-    const term = (await tx.query<{ start_date: string; end_date: string }>('select start_date, end_date from term where id = $1', [a.termId])).rows[0];
-    const club = (await tx.query<{ name: string }>('select name from club where id = $1 and entity_id = $2', [a.clubId, entityId])).rows[0];
-    const inst = (await tx.query<{ name: string }>('select name from instructor where id = $1 and entity_id = $2', [a.instructorId, entityId])).rows[0];
-    if (!term || !club || !inst) return 'Choose a club, a term and an instructor.';
-    const sameDay = (await tx.query<{ club_name: string; start_time: string; end_time: string; room: string; instructor_id: number }>(
-      `select c.name as club_name, s.start_time, s.end_time, s.room, s.instructor_id
-         from club_slot s join club c on c.id = s.club_id
-        where s.entity_id = $1 and s.term_id = $2 and s.weekday = $3`, [entityId, a.termId, a.weekday])).rows;
-    for (const o of sameDay) {
-      if (!overlaps(o.start_time, o.end_time, a.startTime, a.endTime)) continue;
-      if (o.instructor_id === a.instructorId) return `${inst.name} already teaches ${o.club_name} from ${o.start_time} to ${o.end_time} that day.`;
-      if (o.room.toLowerCase() === a.room.trim().toLowerCase()) return `${o.room} is already used by ${o.club_name} from ${o.start_time} to ${o.end_time} that day.`;
-    }
-    const slotId = (await tx.query<{ id: number }>(
-      `insert into club_slot (entity_id, club_id, term_id, weekday, start_time, end_time, room, instructor_id, capacity, fee_per_term)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
-      [entityId, a.clubId, a.termId, a.weekday, a.startTime, a.endTime, a.room.trim(), a.instructorId, a.capacity, a.feePerTerm])).rows[0].id;
-    const closed = await closedDates(tx, entityId, term.start_date, term.end_date);
-    for (const date of sessionDates(term.start_date, term.end_date, a.weekday).filter((d) => !closed.has(d))) {
-      await tx.query('insert into club_session (entity_id, slot_id, session_date, instructor_id) values ($1, $2, $3, $4)', [entityId, slotId, date, a.instructorId]);
-    }
-    await log(tx, 'club_slot_created', `${club.name} slot ${slotId}`);
-    return null;
-  });
+  return db.transaction(async (tx) => (await insertSlot(tx, entityId, a, false)).error ?? null);
 }
 
 // --------------------------------------------------------------------- enrolment
@@ -85,7 +128,7 @@ async function promoteWaitlist(tx: Queryable, entityId: number, slotId: number, 
     let promoted = false;
     for (const w of waiting) {
       if (await childClash(tx, w.child_id, slot, null)) continue;
-      const start = date < slot.term_start ? slot.term_start : date;
+      const start = date < slot.from_date ? slot.from_date : date;
       await tx.query("update club_enrolment set status = 'enrolled', start_date = $2, billed_from = $2 where id = $1", [w.id, start]);
       await log(tx, 'club_waitlist_promoted', `child ${w.child_id}`, `${slot.club_name} slot ${slotId}`);
       promoted = true;
@@ -95,31 +138,61 @@ async function promoteWaitlist(tx: Queryable, entityId: number, slotId: number, 
   }
 }
 
+export type DateRange = { from: string; to: string };
+
+/**
+ * Put one child into one slot. Without dates the child joins for the rest of the slot's run, and waits
+ * on the list if it is full. With dates (holiday daycare) the booking covers those days only and is
+ * refused when the slot is full on them.
+ */
+export async function enrolTx(tx: Queryable, entityId: number, childId: number, slot: Slot, today: string, now: string, range: DateRange | null = null): Promise<{ error?: string; status?: 'enrolled' | 'waitlisted' }> {
+  const child = (await tx.query<{ name: string; external: boolean; level_id: number | null; exit_date: string | null }>(
+    `select c.name, c.external, c.exit_date, cy.level_id
+       from child c left join child_year cy on cy.child_id = c.id and cy.year_id = $3 and cy.status = 'active'
+      where c.id = $1 and c.entity_id = $2`, [childId, entityId, slot.year_id])).rows[0];
+  if (!child) return { error: 'Choose a child.' };
+  if (child.external) {
+    if (!slot.open_to_external) return { error: `${slot.club_name} is for the school's own students only.` };
+  } else {
+    if (!child.level_id) return { error: `${child.name} has no class place this year.` };
+    if (!(slot.level_ids ?? []).includes(child.level_id)) return { error: `${child.name} is not in a level ${slot.club_name} accepts.` };
+  }
+  const live = (await tx.query<{ status: string }>(
+    "select status from club_enrolment where child_id = $1 and slot_id = $2 and status in ('enrolled', 'waitlisted')", [childId, slot.id])).rows[0];
+  if (live) return { error: `${child.name} is already ${live.status === 'enrolled' ? 'booked in this slot' : 'on the waitlist for this slot'}. Change that booking instead of adding another.` };
+
+  let start = today < slot.from_date ? slot.from_date : today;
+  let end: string | null = null;
+  if (range) {
+    start = range.from < slot.from_date ? slot.from_date : range.from;
+    end = range.to > slot.to_date ? slot.to_date : range.to;
+    if (end < start) return { error: 'Those dates are outside the programme.' };
+  }
+  const clash = await childClash(tx, childId, slot, null, start, end ?? slot.to_date);
+  if (clash) return { error: clash };
+
+  let status: 'enrolled' | 'waitlisted' = slot.enrolled < slot.capacity ? 'enrolled' : 'waitlisted';
+  if (range) {
+    const taken = (await tx.query<{ n: number }>(
+      `select count(*) as n from club_enrolment e where e.slot_id = $1 and e.status = 'enrolled' and e.start_date <= $3::date and coalesce(e.end_date, $4::date) >= $2::date`,
+      [slot.id, start, end, slot.to_date])).rows[0].n;
+    if (taken >= slot.capacity) return { error: `${slot.club_name} is full on those dates (${slot.capacity} children).` };
+    status = 'enrolled';
+  }
+  await tx.query(
+    `insert into club_enrolment (entity_id, child_id, slot_id, status, start_date, end_date, billed_from, created_at) values ($1, $2, $3, $4, $5, $6, $5, $7)`,
+    [entityId, childId, slot.id, status, start, end, now]);
+  await log(tx, 'club_enrolment', child.name, `${slot.club_name} slot ${slot.id}: ${status}${range ? `, ${start} to ${end}` : ''}`, entityId);
+  return { status };
+}
+
 /** Enrol a child in a slot, or put them on the waitlist when it is full. */
 export async function enrolInClub(entityId: number, childId: number, slotId: number, today: string, now: string): Promise<{ error?: string; status?: 'enrolled' | 'waitlisted' }> {
   const db = await getDb();
   return db.transaction(async (tx) => {
     const slot = await slotById(tx, entityId, slotId);
     if (!slot) return { error: 'Slot not found.' };
-    const child = (await tx.query<{ name: string; level_sort: number }>(
-      `select c.name, l.sort as level_sort
-         from child c join child_year cy on cy.child_id = c.id and cy.year_id = $3 and cy.status = 'active' join level l on l.id = cy.level_id
-        where c.id = $1 and c.entity_id = $2`, [childId, entityId, slot.year_id])).rows[0];
-    if (!child) return { error: 'Choose a child enrolled at this school this year.' };
-    if (child.level_sort < slot.min_level || child.level_sort > slot.max_level) return { error: `${child.name} is not in a level this club accepts.` };
-    const live = (await tx.query<{ status: string }>(
-      "select status from club_enrolment where child_id = $1 and slot_id = $2 and status in ('enrolled', 'waitlisted')", [childId, slotId])).rows[0];
-    if (live) return { error: `${child.name} is already ${live.status === 'enrolled' ? 'in this slot' : 'on the waitlist for this slot'}.` };
-    const clash = await childClash(tx, childId, slot, null);
-    if (clash) return { error: clash };
-
-    const status = slot.enrolled < slot.capacity ? 'enrolled' : 'waitlisted';
-    const start = today < slot.term_start ? slot.term_start : today;
-    await tx.query(
-      `insert into club_enrolment (entity_id, child_id, slot_id, status, start_date, billed_from, created_at) values ($1, $2, $3, $4, $5, $5, $6)`,
-      [entityId, childId, slotId, status, start, now]);
-    await log(tx, 'club_enrolment', `child ${childId}`, `${slot.club_name} slot ${slotId}: ${status}`);
-    return { status };
+    return enrolTx(tx, entityId, childId, slot, today, now);
   });
 }
 
@@ -179,8 +252,8 @@ export async function swapSlot(entityId: number, enrolmentId: number, toSlotId: 
 }
 
 export type RosterRow = {
-  child_id: number; code: string; name: string; class_name: string | null;
-  kind: 'regular' | 'guest'; away_to: string | null; attendance: string | null;
+  child_id: number; code: string; name: string; class_name: string | null; external: boolean; has_alert: boolean;
+  kind: 'regular' | 'guest' | 'dropin'; away_to: string | null; attendance: string | null;
 };
 
 /** Who is expected at a session: regular members on that date, minus those making it up elsewhere, plus guests. */
@@ -189,7 +262,8 @@ export async function sessionRoster(tx: Queryable, sessionId: number): Promise<R
     `with s as (
        select cs.id, cs.slot_id, cs.session_date, t.year_id
          from club_session cs join club_slot sl on sl.id = cs.slot_id join term t on t.id = sl.term_id where cs.id = $1)
-     select c.id as child_id, c.code, c.name, cy.class_name, x.kind, x.away_to, a.status as attendance
+     select c.id as child_id, c.code, c.name, cy.class_name, c.external, x.kind, x.away_to, a.status as attendance,
+            (c.medical_notes is not null or exists (select 1 from health_profile h where h.child_id = c.id and (h.allergies is not null or h.conditions is not null))) as has_alert
        from (
          select e.child_id, 'regular' as kind,
                 (select to_char(ts.session_date, 'YYYY-MM-DD') from club_makeup m join club_session ts on ts.id = m.to_session_id
@@ -199,11 +273,13 @@ export async function sessionRoster(tx: Queryable, sessionId: number): Promise<R
             and e.start_date <= s.session_date and (e.end_date is null or e.end_date >= s.session_date)
          union all
          select m.child_id, 'guest', null from club_makeup m, s where m.to_session_id = s.id
+         union all
+         select d.child_id, 'dropin', null from club_dropin d, s where d.session_id = s.id
        ) x
        join child c on c.id = x.child_id
        left join child_year cy on cy.child_id = c.id and cy.year_id = (select year_id from s)
        left join club_attendance a on a.session_id = $1 and a.child_id = c.id
-      order by x.kind desc, c.name`, [sessionId])).rows;
+      order by case x.kind when 'regular' then 1 when 'guest' then 2 else 3 end, c.name`, [sessionId])).rows;
 }
 
 /** One-off change: the child misses one session and attends another session of the same club instead. */
@@ -297,54 +373,107 @@ export async function simulateAttendance(entityId: number, before: string): Prom
 
 // ----------------------------------------------------------------------- billing
 
-type ToBill = { enrolment_id: number; child_id: number; family_id: number; code: string; slot_id: number; club_name: string; weekday: number; start_time: string; end_time: string; fee_per_term: number; billed_from: string };
+type ToBill = {
+  enrolment_id: number; child_id: number; family_id: number; code: string; slot_id: number; club_id: number; club_name: string; fee_basis: string;
+  day_rate: number | null; programme_fee: number | null; weekday: number; start_time: string; end_time: string; fee_per_term: number;
+  billed_from: string; start_date: string; end_date: string | null;
+};
+type DropIn = { id: number; child_id: number; family_id: number; code: string; club_name: string; session_date: string; fee: number };
+type InvLine = { description: string; unit: number; num: number; den: number; net: number };
 
 /**
- * One club invoice per child for every enrolled, unbilled club place in the term.
- * Club fees go through the same invoice, QR and receipt path as tuition (spec principle 2).
+ * One programme invoice per child for everything enrolled and not yet billed in the term:
+ * weekly slots at the term fee (part-term for a late joiner), booked days at the day rate,
+ * a whole-programme fee once, and drop-in days. They go through the same invoice, QR and
+ * receipt path as tuition (spec principle 2).
  */
 export async function issueClubInvoices(entityId: number, termId: number, issueDate: string): Promise<number> {
   const db = await getDb();
   return db.transaction(async (tx) => {
-    const entity = (await tx.query<{ code: string }>('select code from entity where id = $1', [entityId])).rows[0];
     const term = (await tx.query<{ seq: number; year_name: string }>(
       'select t.seq, y.name as year_name from term t join academic_year y on y.id = t.year_id where t.id = $1', [termId])).rows[0];
-    const yy = term.year_name.slice(-2);
+    const rules = await rulesFor(tx, entityId);
     const rows = (await tx.query<ToBill>(
-      `select e.id as enrolment_id, e.child_id, c.family_id, c.code, s.id as slot_id, cl.name as club_name, s.weekday, s.start_time, s.end_time, s.fee_per_term, e.billed_from
+      `select e.id as enrolment_id, e.child_id, c.family_id, c.code, s.id as slot_id, cl.id as club_id, cl.name as club_name, cl.fee_basis, cl.day_rate, cl.programme_fee,
+              s.weekday, s.start_time, s.end_time, s.fee_per_term, e.billed_from, e.start_date, e.end_date
          from club_enrolment e join club_slot s on s.id = e.slot_id join club cl on cl.id = s.club_id join child c on c.id = e.child_id
         where e.entity_id = $1 and s.term_id = $2 and e.status = 'enrolled' and e.invoice_id is null
-        order by c.code, e.id`, [entityId, termId])).rows;
+        order by c.code, cl.id, s.weekday, e.id`, [entityId, termId])).rows;
+    const dropins = (await tx.query<DropIn>(
+      `select d.id, d.child_id, c.family_id, c.code, cl.name as club_name, x.session_date, d.fee
+         from club_dropin d join club_session x on x.id = d.session_id join club_slot s on s.id = x.slot_id join club cl on cl.id = s.club_id join child c on c.id = d.child_id
+        where d.entity_id = $1 and s.term_id = $2 and d.invoice_id is null order by c.code, x.session_date`, [entityId, termId])).rows;
 
-    const byChild = new Map<number, ToBill[]>();
-    for (const r of rows) byChild.set(r.child_id, [...(byChild.get(r.child_id) ?? []), r]);
+    const children = new Map<number, { family_id: number; code: string; rows: ToBill[]; dropins: DropIn[] }>();
+    const bucket = (r: { child_id: number; family_id: number; code: string }) =>
+      children.get(r.child_id) ?? children.set(r.child_id, { family_id: r.family_id, code: r.code, rows: [], dropins: [] }).get(r.child_id)!;
+    for (const r of rows) bucket(r).rows.push(r);
+    for (const d of dropins) bucket(d).dropins.push(d);
 
     const DAY = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-    for (const [childId, list] of byChild) {
-      const lines = [];
-      for (const r of list) {
+    let issued = 0;
+    for (const [childId, b] of children) {
+      const lines: InvLine[] = [];
+      // Weekly slots: one line each.
+      for (const r of b.rows.filter((x) => x.fee_basis === 'slot_term')) {
         const n = (await tx.query<{ total: number; remaining: number }>(
           `select count(*) as total, count(*) filter (where session_date >= $2::date) as remaining
              from club_session where slot_id = $1 and status <> 'cancelled'`, [r.slot_id, r.billed_from])).rows[0];
-        const net = clubFee(r.fee_per_term, n.remaining, n.total);
-        const part = n.remaining < n.total ? ` (${n.remaining} of ${n.total} sessions)` : '';
-        lines.push({ r, net, description: `${r.club_name} club · ${DAY[r.weekday]} ${r.start_time}–${r.end_time}${part}`, num: n.remaining < n.total ? n.remaining : 1, den: n.remaining < n.total ? n.total : 1 });
+        const part = n.remaining < n.total;
+        lines.push({
+          description: `${r.club_name} · ${DAY[r.weekday]} ${r.start_time}–${r.end_time}${part ? ` (${n.remaining} of ${n.total} sessions)` : ''}`,
+          unit: r.fee_per_term, num: part ? n.remaining : 1, den: part ? n.total : 1, net: clubFee(r.fee_per_term, n.remaining, n.total, rules.programmeRounding),
+        });
       }
-      const seq = await nextNumber(tx, entityId, 'invoice');
+      // Booked by the day, or one fee for the programme: one line per programme.
+      for (const clubId of [...new Set(b.rows.filter((x) => x.fee_basis !== 'slot_term').map((x) => x.club_id))]) {
+        const mine = b.rows.filter((x) => x.club_id === clubId);
+        const first = mine[0];
+        if (first.fee_basis === 'day') {
+          let days = 0;
+          let from = mine[0].start_date;
+          let to = mine[0].end_date ?? mine[0].start_date;
+          for (const r of mine) {
+            days += (await tx.query<{ n: number }>(
+              `select count(*) as n from club_session where slot_id = $1 and status <> 'cancelled' and session_date >= $2::date and ($3::date is null or session_date <= $3::date)`,
+              [r.slot_id, r.start_date, r.end_date])).rows[0].n;
+            if (r.start_date < from) from = r.start_date;
+            if ((r.end_date ?? to) > to) to = r.end_date ?? to;
+          }
+          const rate = first.day_rate ?? 0;
+          if (days > 0) lines.push({ description: `${first.club_name} · ${days} ${days === 1 ? 'day' : 'days'} at THB ${fmt(rate)}, ${from} to ${to}`, unit: rate, num: days, den: 1, net: days * rate });
+        } else {
+          const already = (await tx.query<{ n: number }>(
+            `select count(*) as n from club_enrolment e join club_slot s on s.id = e.slot_id where e.child_id = $1 and s.club_id = $2 and e.invoice_id is not null`, [childId, clubId])).rows[0].n;
+          if (!already) lines.push({ description: `${first.club_name} · programme fee`, unit: first.programme_fee ?? 0, num: 1, den: 1, net: first.programme_fee ?? 0 });
+        }
+      }
+      for (const d of b.dropins) lines.push({ description: `${d.club_name} · drop-in on ${d.session_date}`, unit: d.fee, num: 1, den: 1, net: d.fee });
+      if (lines.length === 0) {
+        // Nothing new to charge (days added to a programme already paid for as a whole): tie them to that invoice.
+        for (const r of b.rows) {
+          await tx.query(
+            `update club_enrolment set invoice_id = (select max(e2.invoice_id) from club_enrolment e2 join club_slot s2 on s2.id = e2.slot_id where e2.child_id = $2 and s2.club_id = $3) where id = $1`,
+            [r.enrolment_id, childId, r.club_id]);
+        }
+        continue;
+      }
+      const { number, ref2 } = await newInvoiceNumber(tx, entityId, term, rules);
       const inv = (await tx.query<{ id: number }>(
         `insert into invoice (entity_id, family_id, child_id, term_id, kind, number, issue_date, due_date, ref1, ref2, total)
          values ($1, $2, $3, $4, 'club', $5, $6, $7, $8, $9, $10) returning id`,
-        [entityId, list[0].family_id, childId, termId, `${entity.code}-INV-${yy}-${String(seq).padStart(5, '0')}`, issueDate, addDays(issueDate, 7),
-          list[0].code, `${yy}${term.seq}${String(seq).padStart(5, '0')}`, lines.reduce((s, l) => s + l.net, 0)])).rows[0].id;
+        [entityId, b.family_id, childId, termId, number, issueDate, addDays(issueDate, rules.otherInvoiceDays), b.code, ref2, lines.reduce((s, l) => s + l.net, 0)])).rows[0].id;
       for (const l of lines) {
         await tx.query(
           `insert into invoice_line (invoice_id, fee_item_id, kind, description, unit_price, proration_num, proration_den, gross, discount, net)
-           values ($1, null, 'club', $2, $3, $4, $5, $6, 0, $6)`, [inv, l.description, l.r.fee_per_term, l.num, l.den, l.net]);
-        await tx.query('update club_enrolment set invoice_id = $2 where id = $1', [l.r.enrolment_id, inv]);
+           values ($1, null, 'club', $2, $3, $4, $5, $6, 0, $6)`, [inv, l.description, l.unit, l.num, l.den, l.net]);
       }
-      await applyFamilyCredit(tx, entityId, list[0].family_id, inv, issueDate);
+      for (const r of b.rows) await tx.query('update club_enrolment set invoice_id = $2 where id = $1', [r.enrolment_id, inv]);
+      for (const d of b.dropins) await tx.query('update club_dropin set invoice_id = $2 where id = $1', [d.id, inv]);
+      await applyFamilyCredit(tx, entityId, b.family_id, inv, issueDate);
+      issued++;
     }
-    await log(tx, 'club_invoice_run', `entity ${entityId} term ${termId}`, `${byChild.size} invoices`);
-    return byChild.size;
+    await log(tx, 'club_invoice_run', `term ${termId}`, `${issued} programme invoices`, entityId);
+    return issued;
   });
 }
